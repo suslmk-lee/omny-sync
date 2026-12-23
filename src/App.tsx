@@ -17,7 +17,7 @@ const PAGES: { id: Page; label: string; hint: string; icon: string }[] = [
   { id: "library", label: "보관함", hint: "받은 파일과 전사 · 요약", icon: "M4 5h16M4 12h16M4 19h10" },
   { id: "sources", label: "소스", hint: "저장소 계정과 동기화 규칙", icon: "M7 18a4 4 0 0 1-.6-7.96A5.5 5.5 0 0 1 17.2 9.1 4.5 4.5 0 0 1 17 18H7Z" },
   { id: "processing", label: "처리", hint: "전사 · 제목 · 요약", icon: "M4 12h2M8 7v10M12 4v16M16 8v8M20 11v2" },
-  { id: "export", label: "내보내기", hint: "Slack · 메일로 보내기와 API", icon: "M12 15V4m0 0L8 8m4-4 4 4M5 14v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" },
+  { id: "export", label: "내보내기", hint: "Slack · 메일 · Mate로 보내기와 API", icon: "M12 15V4m0 0L8 8m4-4 4 4M5 14v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" },
   { id: "settings", label: "설정", hint: "앱 정보와 업데이트", icon: "M5 7h9m4 0h1M5 12h2m4 0h8M5 17h11m4 0h-1M16 5v4M9 10v4M18 15v4" },
 ];
 

@@ -11,13 +11,14 @@ type Config = {
   auto: boolean;
   include_transcript: boolean;
   tested: boolean;
+  url: string;
   host: string;
   port: number;
   username: string;
   from: string;
   to: string[];
 };
-export type Destination = { id: number; kind: "slack" | "email"; name: string; enabled: boolean; config: Config; has_secret: boolean };
+export type Destination = { id: number; kind: "slack" | "email" | "mate"; name: string; enabled: boolean; config: Config; has_secret: boolean };
 type Delivery = {
   id: number;
   destination_id: number;
@@ -26,13 +27,14 @@ type Delivery = {
   last_error: string | null;
   updated_at: number;
   sent_at: number | null;
+  note: string | null;
   destination: string;
   kind: string;
   title: string;
   filename: string;
 };
 
-const KIND = { slack: "Slack", email: "메일" };
+const KIND = { slack: "Slack", email: "메일", mate: "Mate" };
 const STATUS: Record<string, { label: string; tone: string }> = {
   pending: { label: "대기", tone: "bg-slate-200 text-slate-700" },
   sending: { label: "전송 중", tone: "bg-blue-100 text-blue-700" },
@@ -52,7 +54,7 @@ const blank = (kind: Destination["kind"]): Destination => ({
   name: "",
   enabled: true,
   has_secret: false,
-  config: { rule_ids: [], auto: false, include_transcript: false, tested: false, host: "", port: 587, username: "", from: "", to: [] },
+  config: { rule_ids: [], auto: false, include_transcript: false, tested: false, url: "", host: "", port: 587, username: "", from: "", to: [] },
 });
 
 function Editor({ initial, rules, onClose }: { initial: Destination; rules: Rule[]; onClose: (saved: boolean) => void }) {
@@ -76,9 +78,21 @@ function Editor({ initial, rules, onClose }: { initial: Destination; rules: Rule
       <fieldset className="space-y-3">
         <legend className="mb-2 text-xs font-semibold tracking-wide text-slate-500">보낼 곳</legend>
         <Field label="이름">
-          <input className={input} value={d.name} placeholder={d.kind === "slack" ? "예: #회의록 채널" : "예: 팀 메일"} onChange={(e) => setD({ ...d, name: e.target.value })} />
+          <input className={input} value={d.name} placeholder={{ slack: "예: #회의록 채널", email: "예: 팀 메일", mate: "예: Mate" }[d.kind]} onChange={(e) => setD({ ...d, name: e.target.value })} />
         </Field>
-        {d.kind === "slack" ? (
+        {d.kind === "mate" ? (
+          <>
+            <Field label="서버 주소">
+              <input className={input} value={d.config.url} placeholder="https://…" onChange={(e) => set({ url: e.target.value })} />
+            </Field>
+            <Field label="개인 API 토큰">
+              <input className={input} type="password" value={secret} placeholder={kept || "qmr_…"} onChange={(e) => setSecret(e.target.value)} />
+            </Field>
+            <p className="text-xs text-slate-500">
+              Mate가 녹음 내용을 보고 맞는 프로젝트의 자료에 넣습니다. 제목 · 요약과 함께 <b>전사 전문</b>이 전송됩니다. 토큰은 OS 키체인에 보관됩니다.
+            </p>
+          </>
+        ) : d.kind === "slack" ? (
           <>
             <Field label="Incoming Webhook 주소">
               <input className={input} type="password" value={secret} placeholder={kept || "https://hooks.slack.com/services/…"} onChange={(e) => setSecret(e.target.value)} />
@@ -120,7 +134,7 @@ function Editor({ initial, rules, onClose }: { initial: Destination; rules: Rule
 
       <fieldset>
         <legend className="mb-2 text-xs font-semibold tracking-wide text-slate-500">무엇을 보낼지</legend>
-        <p className="mb-2 text-sm text-slate-700">요약이 새로 만들어진 녹음의 제목과 요약을 보냅니다. 대상 규칙:</p>
+        <p className="mb-2 text-sm text-slate-700">요약이 새로 만들어진 녹음의 {d.kind === "mate" ? "제목 · 요약 · 전사 전문" : "제목과 요약"}을 보냅니다. 대상 규칙:</p>
         <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
           {rules.map((r) => (
             <label key={r.id} className="flex items-center gap-2">
@@ -130,10 +144,12 @@ function Editor({ initial, rules, onClose }: { initial: Destination; rules: Rule
           ))}
         </div>
         <p className="mt-1.5 text-xs text-slate-500">{d.config.rule_ids.length ? "고른 규칙의 녹음만 보냅니다." : "아무것도 고르지 않으면 모든 규칙의 녹음을 보냅니다."}</p>
-        <label className="mt-3 flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={d.config.include_transcript} onChange={(e) => set({ include_transcript: e.target.checked })} />
-          전사문 전체도 함께 보내기 {d.kind === "email" ? "(첨부 파일)" : "(메시지 뒤에 붙임)"}
-        </label>
+        {d.kind !== "mate" && (
+          <label className="mt-3 flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={d.config.include_transcript} onChange={(e) => set({ include_transcript: e.target.checked })} />
+            전사문 전체도 함께 보내기 {d.kind === "email" ? "(첨부 파일)" : "(메시지 뒤에 붙임)"}
+          </label>
+        )}
       </fieldset>
 
       <fieldset>
@@ -151,7 +167,7 @@ function Editor({ initial, rules, onClose }: { initial: Destination; rules: Rule
             <span>
               <b>자동 전송</b>
               <span className="block text-xs text-slate-500">
-                {d.config.tested ? "요약이 만들어지면 바로 보냅니다. 보낸 것은 되돌릴 수 없습니다." : "시험 전송이 성공한 뒤에 고를 수 있습니다. 먼저 저장하고 목록에서 '시험 전송'을 눌러 주세요."}
+                {d.config.tested ? "요약이 만들어지면 바로 보냅니다. 보낸 것은 되돌릴 수 없습니다." : `${d.kind === "mate" ? "연결 확인" : "시험 전송"}이 성공한 뒤에 고를 수 있습니다. 먼저 저장하고 목록에서 눌러 주세요.`}
               </span>
             </span>
           </label>
@@ -219,11 +235,11 @@ export default function Export({ rules }: { rules: Rule[] }) {
         </div>
 
         {adding && (
-          <div className="mb-3 grid grid-cols-2 gap-2 rounded-md bg-slate-50 p-3">
-            {(["slack", "email"] as const).map((kind) => (
+          <div className="mb-3 grid grid-cols-3 gap-2 rounded-md bg-slate-50 p-3">
+            {(["slack", "email", "mate"] as const).map((kind) => (
               <button key={kind} className="rounded-md border border-slate-200 bg-white px-3 py-2 text-left text-sm hover:border-blue-400" onClick={() => (setAdding(false), setEditing(blank(kind)))}>
                 <span className="block font-medium">{KIND[kind]}</span>
-                <span className="text-xs text-slate-500">{kind === "slack" ? "채널의 Incoming Webhook으로 보내기" : "SMTP 서버로 메일 보내기"}</span>
+                <span className="text-xs text-slate-500">{{ slack: "채널의 Incoming Webhook으로 보내기", email: "SMTP 서버로 메일 보내기", mate: "Mate 서버가 프로젝트 자료에 넣기" }[kind]}</span>
               </button>
             ))}
           </div>
@@ -246,12 +262,12 @@ export default function Export({ rules }: { rules: Rule[] }) {
                   {KIND[d.kind]}
                   {d.kind === "email" && ` → ${d.config.to.join(", ")}`} · {d.config.auto ? "자동 전송" : "확인 후 전송"} ·{" "}
                   {d.config.rule_ids.length ? rules.filter((r) => d.config.rule_ids.includes(r.id)).map(ruleName).join(", ") : "모든 규칙"}
-                  {d.config.include_transcript && " · 전사문 포함"}
+                  {(d.config.include_transcript || d.kind === "mate") && " · 전사문 포함"}
                 </p>
               </div>
-              {!d.config.tested && <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">시험 전송 전</span>}
-              <button className={small} disabled={!!busy} onClick={() => run(`test${d.id}`, `'${d.name}'(으)로 시험 메시지를 보냈습니다. 받은 쪽에서 확인해 보세요.`, "test_destination", { id: d.id })}>
-                {busy === `test${d.id}` ? "보내는 중…" : "시험 전송"}
+              {!d.config.tested && <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">{d.kind === "mate" ? "연결 확인 전" : "시험 전송 전"}</span>}
+              <button className={small} disabled={!!busy} onClick={() => run(`test${d.id}`, d.kind === "mate" ? `'${d.name}' 서버와 토큰을 확인했습니다. 실제 녹음은 보내지 않았습니다.` : `'${d.name}'(으)로 시험 메시지를 보냈습니다. 받은 쪽에서 확인해 보세요.`, "test_destination", { id: d.id })}>
+                {busy === `test${d.id}` ? "확인 중…" : d.kind === "mate" ? "연결 확인" : "시험 전송"}
               </button>
               <button className={small} onClick={() => setEditing(d)}>편집</button>
               <Confirm label="삭제" armedLabel="한 번 더 누르면 삭제" onConfirm={() => run("", "", "delete_destination", { id: d.id })} />
@@ -296,9 +312,9 @@ export default function Export({ rules }: { rules: Rule[] }) {
                   <span className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${s.tone}`}>{s.label}</span>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm">{d.title} <span className="text-slate-400">→</span> {d.destination}</p>
-                    <p className="truncate text-xs text-slate-500" title={d.last_error ?? ""}>
+                    <p className="truncate text-xs text-slate-500" title={d.last_error ?? d.note ?? ""}>
                       {when(d.sent_at ?? d.updated_at)}
-                      {d.last_error && ` · ${d.last_error}`}
+                      {d.last_error ? ` · ${d.last_error}` : d.note && d.status === "sent" ? ` · ${d.note}` : ""}
                     </p>
                   </div>
                   {d.status !== "sending" && (

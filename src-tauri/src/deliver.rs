@@ -1,4 +1,5 @@
-//! Sending a recording's title and summary somewhere else: a Slack channel or an email inbox.
+//! Sending a recording's title and summary somewhere else: a Slack channel, an email inbox,
+//! or a Mate server (which files the recording under the right project).
 
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ pub struct Config {
     pub include_transcript: bool,
     /// A test send succeeded with these settings; required before `auto` can be switched on.
     pub tested: bool,
+    /// Mate only: the server's address.
+    pub url: String,
     // Email only.
     pub host: String,
     pub port: u16,
@@ -47,6 +50,10 @@ pub struct Message {
     /// Markdown, as NotebookLM wrote it.
     pub summary: String,
     pub transcript: Option<String>,
+    /// The app's id for the download; destinations that deduplicate key on it.
+    pub item_id: Option<i64>,
+    /// RFC 3339, when the source says the recording was last modified.
+    pub recorded_at: Option<String>,
 }
 
 pub struct SendError {
@@ -150,10 +157,48 @@ pub fn email_parts(msg: &Message) -> (String, String, String) {
     (subject, plain, html)
 }
 
+/// Mate takes the request body whole; over this it answers "too large".
+const MATE_LIMIT: usize = 4 * 1024 * 1024;
+
+fn mate_body(msg: &Message) -> Result<serde_json::Value, SendError> {
+    let id = msg.item_id.ok_or_else(|| SendError::permanent("앱이 내려받은 녹음만 Mate로 보낼 수 있습니다"))?;
+    Ok(serde_json::json!({
+        "id": id.to_string(),
+        "title": msg.title,
+        "recorded_at": msg.recorded_at,
+        "summary": msg.summary,
+        "transcript": msg.transcript.as_deref().unwrap_or_default(),
+    }))
+}
+
+/// Turn Mate's answer into a line for the delivery record.
+fn mate_note(answer: &serde_json::Value) -> String {
+    let project = answer["project"].as_str().filter(|p| !p.is_empty());
+    let prob = answer["prob"].as_f64().map(|p| format!(" ({:.0}%)", p * 100.0)).unwrap_or_default();
+    let filed = match (answer["status"].as_str(), project) {
+        (Some("auto"), Some(p)) => format!("프로젝트 '{p}'에 넣음{prob}"),
+        (Some("suggested"), Some(p)) => format!("프로젝트 '{p}' 제안됨{prob}"),
+        (Some("none"), _) => "맞는 프로젝트를 찾지 못함".to_owned(),
+        (status, _) => format!("받음 ({})", status.unwrap_or("상태 없음")),
+    };
+    if answer["duplicate"] == true { format!("{filed} · 이미 받은 녹음") } else { filed }
+}
+
+fn mate_url(config: &Config, path: &str) -> String {
+    format!("{}{path}", config.url.trim().trim_end_matches('/'))
+}
+
 /// What the user will see before approving: the text as it will be sent.
 pub fn preview(kind: &str, msg: &Message) -> String {
     match kind {
         "slack" => slack_text(msg),
+        "mate" => format!(
+            "제목: {}\n녹음 시각: {}\n전사 전문: {}자 (함께 전송)\n\n{}",
+            msg.title,
+            msg.recorded_at.as_deref().unwrap_or("알 수 없음"),
+            msg.transcript.as_deref().map_or(0, |t| t.chars().count()),
+            msg.summary.trim()
+        ),
         _ => {
             let (subject, plain, _) = email_parts(msg);
             let attachment = if msg.transcript.is_some() { "\n[첨부] 전사문.txt" } else { "" };
@@ -183,8 +228,67 @@ pub fn validate(kind: &str, config: &Config, secret: Option<&str>) -> Result<(),
             }
             Ok(())
         }
+        "mate" => {
+            let url = config.url.trim();
+            // Plain http only for a server on this machine: the token and transcripts travel in the request.
+            let local = url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1");
+            if !url.starts_with("https://") && !local {
+                return Err("Mate 서버 주소는 https:// 로 시작해야 합니다".into());
+            }
+            match secret {
+                Some(token) if !token.starts_with("qmr_") => Err("Mate 개인 API 토큰은 qmr_ 로 시작합니다".into()),
+                _ => Ok(()),
+            }
+        }
         other => Err(format!("지원하지 않는 전송 대상: {other}")),
     }
+}
+
+/// Classify a Mate response the way its API promises: 400/401/403 (and a wrong address)
+/// won't get better by retrying; timeouts, rate limits and server errors might.
+fn mate_error(status: reqwest::StatusCode, body: &str) -> SendError {
+    let message = format!("Mate 응답 {status}: {}", body.chars().take(200).collect::<String>());
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) { SendError::transient(message) } else { SendError::permanent(message) }
+}
+
+async fn send_mate(http: &reqwest::Client, config: &Config, token: &str, msg: &Message) -> Result<Option<String>, SendError> {
+    let body = serde_json::to_vec(&mate_body(msg)?).map_err(|e| SendError::permanent(e.to_string()))?;
+    if body.len() > MATE_LIMIT {
+        return Err(SendError::permanent(format!("전사문이 너무 길어 보낼 수 없습니다 ({:.1}MB, 한도 4MB)", body.len() as f64 / 1048576.0)));
+    }
+    let res = http
+        .post(mate_url(config, "/meetings/import"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        // The server answers after it has decided on a project, which can take a while.
+        .timeout(Duration::from_secs(90))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| SendError::transient(format!("Mate 서버에 연결하지 못했습니다: {e}")))?;
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(mate_error(status, &text));
+    }
+    Ok(serde_json::from_str::<serde_json::Value>(&text).ok().map(|answer| mate_note(&answer)))
+}
+
+/// Check a destination without sending anything real where that is possible.
+pub async fn test(http: &reqwest::Client, kind: &str, config: &Config, secret: &str, sample: &Message) -> Result<(), SendError> {
+    if kind != "mate" {
+        return send(http, kind, config, secret, sample).await.map(|_| ());
+    }
+    // Mate would file a sample as a real recording, so only the token is checked.
+    let res = http
+        .get(mate_url(config, "/me"))
+        .bearer_auth(secret)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| SendError::transient(format!("Mate 서버에 연결하지 못했습니다: {e}")))?;
+    let status = res.status();
+    if status.is_success() { Ok(()) } else { Err(mate_error(status, &res.text().await.unwrap_or_default())) }
 }
 
 async fn send_slack(http: &reqwest::Client, webhook: &str, msg: &Message) -> Result<(), SendError> {
@@ -233,10 +337,12 @@ async fn send_email(config: &Config, password: &str, msg: &Message) -> Result<()
     transport.build().send(email).await.map(|_| ()).map_err(|e| SendError { permanent: e.is_permanent(), message: format!("메일을 보내지 못했습니다: {e}") })
 }
 
-pub async fn send(http: &reqwest::Client, kind: &str, config: &Config, secret: &str, msg: &Message) -> Result<(), SendError> {
+/// Send `msg`; on success, whatever the destination had to say about it.
+pub async fn send(http: &reqwest::Client, kind: &str, config: &Config, secret: &str, msg: &Message) -> Result<Option<String>, SendError> {
     match kind {
-        "slack" => send_slack(http, secret, msg).await,
-        "email" => send_email(config, secret, msg).await,
+        "slack" => send_slack(http, secret, msg).await.map(|()| None),
+        "email" => send_email(config, secret, msg).await.map(|()| None),
+        "mate" => send_mate(http, config, secret, msg).await,
         other => Err(SendError::permanent(format!("지원하지 않는 전송 대상: {other}"))),
     }
 }
@@ -252,6 +358,8 @@ mod tests {
             filename: "음성 1.m4a".into(),
             summary: "**한 줄 요약**\n일정을 정했습니다.\n\n## 핵심 내용\n* **출시**: 금요일 <확정>\n  - 세부 항목".into(),
             transcript: transcript.map(Into::into),
+            item_id: Some(42),
+            recorded_at: Some("2026-12-23T01:02:03Z".into()),
         }
     }
 
@@ -301,6 +409,66 @@ mod tests {
         assert!(!send_slack(&http, "http://127.0.0.1:9/none", &msg).await.err().unwrap().permanent); // nothing listening
     }
 
+    /// Against a local stand-in for a Mate server: the request it gets, and how each kind
+    /// of answer is recorded.
+    #[tokio::test]
+    async fn mate_requests_and_responses() {
+        use axum::{extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
+        use std::sync::{Arc, Mutex};
+        type Seen = Arc<Mutex<Vec<serde_json::Value>>>;
+        let seen: Seen = Default::default();
+        let authorized = |h: &HeaderMap| h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer qmr_good");
+        let import = move |State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+            if !authorized(&headers) {
+                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "bad token" })));
+            }
+            let duplicate = seen.lock().unwrap().iter().any(|b| b["id"] == body["id"]);
+            seen.lock().unwrap().push(body);
+            let mut answer = serde_json::json!({ "status": "auto", "project": "출시 준비", "prob": 0.93 });
+            if duplicate {
+                answer["duplicate"] = true.into();
+            }
+            (StatusCode::OK, Json(answer))
+        };
+        let app = Router::new()
+            .route("/ok/meetings/import", post(import))
+            .route("/ok/me", get(move |headers: HeaderMap| async move { if authorized(&headers) { StatusCode::OK } else { StatusCode::UNAUTHORIZED } }))
+            .route("/down/meetings/import", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/bad/meetings/import", post(|| async { (StatusCode::BAD_REQUEST, "missing title") }))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let http = reqwest::Client::new();
+        let at = |path: &str| Config { url: format!("{base}/{path}/"), ..Default::default() }; // trailing slash is tolerated
+        let msg = message(Some("전사 전문"));
+
+        assert_eq!(send(&http, "mate", &at("ok"), "qmr_good", &msg).await.ok().unwrap().as_deref(), Some("프로젝트 '출시 준비'에 넣음 (93%)"));
+        let got = seen.lock().unwrap()[0].clone();
+        assert_eq!(got, serde_json::json!({ "id": "42", "title": "주간 회의 <A&B>", "recorded_at": "2026-12-23T01:02:03Z", "summary": msg.summary, "transcript": "전사 전문" }));
+        // Sending again is safe: the server says it already has it, and that counts as success.
+        assert_eq!(send(&http, "mate", &at("ok"), "qmr_good", &msg).await.ok().unwrap().as_deref(), Some("프로젝트 '출시 준비'에 넣음 (93%) · 이미 받은 녹음"));
+
+        assert!(send(&http, "mate", &at("ok"), "qmr_wrong", &msg).await.err().unwrap().permanent);
+        assert!(send(&http, "mate", &at("bad"), "qmr_good", &msg).await.err().unwrap().permanent);
+        assert!(!send(&http, "mate", &at("down"), "qmr_good", &msg).await.err().unwrap().permanent);
+        assert!(!send(&http, "mate", &Config { url: "http://127.0.0.1:9".into(), ..Default::default() }, "qmr_good", &msg).await.err().unwrap().permanent);
+        // A file the app didn't download has no id to deduplicate on, and nothing is sent.
+        assert!(send(&http, "mate", &at("ok"), "qmr_good", &Message { item_id: None, ..message(None) }).await.err().unwrap().permanent);
+        let huge = Message { transcript: Some("가".repeat(2_000_000)), ..message(None) };
+        assert!(send(&http, "mate", &at("ok"), "qmr_good", &huge).await.err().unwrap().message.contains("4MB"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // The test button only checks the token: nothing new arrives at the server.
+        assert!(test(&http, "mate", &at("ok"), "qmr_good", &msg).await.is_ok());
+        assert!(test(&http, "mate", &at("ok"), "qmr_wrong", &msg).await.err().unwrap().permanent);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        assert_eq!(mate_note(&serde_json::json!({ "status": "suggested", "project": "A", "prob": 0.5 })), "프로젝트 'A' 제안됨 (50%)");
+        assert_eq!(mate_note(&serde_json::json!({ "status": "none" })), "맞는 프로젝트를 찾지 못함");
+    }
+
     #[test]
     fn settings_are_validated() {
         let ok = Config { host: "smtp.example.com".into(), port: 587, from: "me@example.com".into(), to: vec!["you@example.com".into()], ..Default::default() };
@@ -312,6 +480,12 @@ mod tests {
         assert!(validate("slack", &Config::default(), Some("https://hooks.slack.com.evil.example/x")).is_err());
         assert!(validate("slack", &Config::default(), Some("http://hooks.slack.com/services/x")).is_err());
         assert!(validate("slack", &Config::default(), None).is_ok()); // keeping the stored one
+        let mate = |url: &str| Config { url: url.into(), ..Default::default() };
+        assert!(validate("mate", &mate("https://mate.example.com"), Some("qmr_abc")).is_ok());
+        assert!(validate("mate", &mate("http://localhost:8080"), Some("qmr_abc")).is_ok());
+        assert!(validate("mate", &mate("http://mate.example.com"), Some("qmr_abc")).is_err()); // token over plain http
+        assert!(validate("mate", &mate("https://mate.example.com"), Some("ghp_abc")).is_err());
+        assert!(validate("mate", &mate(""), None).is_err());
         assert!(Config { rule_ids: vec![], ..Default::default() }.covers(7) && !Config { rule_ids: vec![1], ..Default::default() }.covers(7));
     }
 }

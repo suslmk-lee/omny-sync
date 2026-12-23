@@ -512,12 +512,15 @@ fn message_for(state: &AppState, audio: &Path, include_transcript: bool) -> anyh
     let filename = audio.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let rules = state.db.rules()?;
     let rule = rules.iter().find(|r| !r.local_path.trim().is_empty() && audio.starts_with(r.local_path.trim()));
+    let item = state.db.item_for(audio)?;
     Ok(deliver::Message {
         title: state.db.recording(audio)?.title().map_or_else(|| filename.clone(), str::to_owned),
         rule_name: rule.map(SyncRule::display_name).unwrap_or_default(),
         filename,
         summary,
         transcript: include_transcript.then(|| read(transcribe::transcript_path(audio))).flatten(),
+        item_id: item.as_ref().map(|i| i.id),
+        recorded_at: item.map(|i| i.modified_time).filter(|t| !t.is_empty()),
     })
 }
 
@@ -535,6 +538,12 @@ fn queue_deliveries(app: &AppHandle, rule_id: i64, audio: &Path) {
     let _ = app.emit("deliveries-changed", ());
 }
 
+/// Mate files recordings by what was said, so it always gets the transcript; the others
+/// only when the user asked for it.
+fn wants_transcript(kind: &str, config: &deliver::Config) -> bool {
+    kind == "mate" || config.include_transcript
+}
+
 /// Send one delivery and record the outcome.
 async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
     let state = app.state::<AppState>();
@@ -548,7 +557,7 @@ async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
     let audio = PathBuf::from(&delivery.local_path);
     let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
 
-    let prepared = message_for(&state, &audio, config.include_transcript)
+    let prepared = message_for(&state, &audio, wants_transcript(&dest.kind, &config))
         .and_then(|msg| Ok((msg, destination_secret(dest.id)?.get_password().map_err(|_| anyhow::anyhow!("저장된 접속 정보를 읽을 수 없습니다. 전송 대상을 다시 저장해 주세요."))?)));
     let result = match prepared {
         Err(e) => Err(deliver::SendError { permanent: true, message: format!("{e:#}") }),
@@ -560,9 +569,10 @@ async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
         }
     };
     let outcome = match result {
-        Ok(()) => {
+        Ok(note) => {
             state.db.set_delivery(id, "sent", None, true).map_err(err)?;
-            log(app, "info", format!("전송 완료 :: {name} → {}", dest.name));
+            let _ = state.db.set_delivery_note(id, note.as_deref());
+            log(app, "info", format!("전송 완료 :: {name} → {}{}", dest.name, note.map(|n| format!(" :: {n}")).unwrap_or_default()));
             Ok(())
         }
         Err(e) => {
@@ -648,14 +658,19 @@ fn save_destination(state: State<AppState>, destination: DestinationInput, secre
         return Err("이름을 입력해 주세요".into());
     }
     let existing = if destination.id == 0 { None } else { Some(state.db.destination(destination.id).map_err(err)?) };
-    if existing.is_none() && secret.is_none() && (destination.kind == "slack" || !config.username.trim().is_empty()) {
-        return Err(if destination.kind == "slack" { "Webhook 주소를 입력해 주세요" } else { "SMTP 비밀번호를 입력해 주세요" }.into());
+    if existing.is_none() && secret.is_none() && (destination.kind != "email" || !config.username.trim().is_empty()) {
+        return Err(match destination.kind.as_str() {
+            "slack" => "Webhook 주소를 입력해 주세요",
+            "mate" => "Mate 개인 API 토큰을 입력해 주세요",
+            _ => "SMTP 비밀번호를 입력해 주세요",
+        }
+        .into());
     }
     deliver::validate(&destination.kind, &config, secret.as_deref())?;
 
     // A passed test only counts for the settings it was run with.
     let before = existing.as_ref().map(|d| deliver::Config::parse(&d.config));
-    let same_route = before.as_ref().is_some_and(|b| secret.is_none() && (&b.host, b.port, &b.username, &b.from, &b.to) == (&config.host, config.port, &config.username, &config.from, &config.to));
+    let same_route = before.as_ref().is_some_and(|b| secret.is_none() && (&b.url, &b.host, b.port, &b.username, &b.from, &b.to) == (&config.url, &config.host, config.port, &config.username, &config.from, &config.to));
     config.tested = same_route && before.is_some_and(|b| b.tested);
     if config.auto && !config.tested {
         return Err("자동 전송은 시험 전송이 성공한 뒤에 켤 수 있습니다. 먼저 '확인 후 전송'으로 저장하고 시험 전송을 해 주세요.".into());
@@ -697,9 +712,11 @@ async fn test_destination(app: AppHandle, id: i64) -> Result<(), String> {
 **핵심 내용**
 * 실제 녹음의 요약은 이런 형식으로 전송됩니다.".into(),
         transcript: None,
+        item_id: None,
+        recorded_at: None,
     };
     let _one_at_a_time = state.delivering.lock().await;
-    match deliver::send(&state.http, &dest.kind, &config, &secret, &sample).await {
+    match deliver::test(&state.http, &dest.kind, &config, &secret, &sample).await {
         Ok(()) => {
             config.tested = true;
             state.db.save_destination(&db::Destination { config: serde_json::to_string(&config).map_err(err)?, ..dest.clone() }).map_err(err)?;
@@ -746,7 +763,7 @@ fn list_deliveries(state: State<AppState>) -> Result<Vec<DeliveryView>, String> 
 fn preview_delivery(state: State<AppState>, id: i64) -> Result<String, String> {
     let delivery = state.db.delivery(id).map_err(err)?;
     let dest = state.db.destination(delivery.destination_id).map_err(err)?;
-    let msg = message_for(&state, Path::new(&delivery.local_path), deliver::Config::parse(&dest.config).include_transcript).map_err(err)?;
+    let msg = message_for(&state, Path::new(&delivery.local_path), wants_transcript(&dest.kind, &deliver::Config::parse(&dest.config))).map_err(err)?;
     Ok(deliver::preview(&dest.kind, &msg))
 }
 

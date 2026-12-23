@@ -19,6 +19,8 @@ pub struct ItemRef {
     pub id: i64,
     /// The file's id at its storage provider.
     pub remote_id: String,
+    /// When the provider says the file was last modified (RFC 3339 for the built-in providers).
+    pub modified_time: String,
 }
 
 /// A storage account the user connected. Its secrets live in the OS keychain.
@@ -58,7 +60,7 @@ impl Recording {
 pub struct Db(Mutex<Connection>);
 
 /// Schema version this build reads and writes (`PRAGMA user_version`).
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 
 /// Somewhere results are sent to. Its secret (webhook URL, password) lives in the OS keychain.
 #[derive(Clone, Serialize)]
@@ -87,6 +89,8 @@ pub struct Delivery {
     /// Unix seconds.
     pub updated_at: i64,
     pub sent_at: Option<i64>,
+    /// What the destination said about a successful send, when it says anything.
+    pub note: Option<String>,
 }
 
 fn has_table(conn: &Connection, name: &str) -> Result<bool> {
@@ -211,6 +215,10 @@ impl Db {
         if version < 2 {
             migrate_to_v2(&mut conn).context("데이터 구조 변경 실패")?;
         }
+        if version < 3 {
+            // Version 3: a destination's answer to a successful send is kept with the delivery.
+            conn.execute_batch("BEGIN; ALTER TABLE deliveries ADD COLUMN note TEXT; PRAGMA user_version = 3; COMMIT;").context("데이터 구조 변경 실패")?;
+        }
         // A send that was cut off (crash, quit) may or may not have gone out. Don't guess:
         // leave it for the user to look at instead of sending it again.
         conn.execute("UPDATE deliveries SET status = 'unknown', last_error = '전송 도중 앱이 종료되어 결과를 알 수 없습니다' WHERE status = 'sending'", [])?;
@@ -314,8 +322,8 @@ impl Db {
     /// The download record behind a local file, if the app downloaded it.
     pub fn item_for(&self, local_path: &Path) -> Result<Option<ItemRef>> {
         Ok(self.0.lock().unwrap()
-            .query_row("SELECT id, remote_id FROM items WHERE local_path = ?1 ORDER BY id LIMIT 1", params![local_path.to_string_lossy()], |r| {
-                Ok(ItemRef { id: r.get(0)?, remote_id: r.get(1)? })
+            .query_row("SELECT id, remote_id, modified_time FROM items WHERE local_path = ?1 ORDER BY id LIMIT 1", params![local_path.to_string_lossy()], |r| {
+                Ok(ItemRef { id: r.get(0)?, remote_id: r.get(1)?, modified_time: r.get(2)? })
             })
             .optional()?)
     }
@@ -404,10 +412,10 @@ impl Db {
         Ok(())
     }
 
-    const DELIVERY: &'static str = "SELECT id, destination_id, local_path, status, attempts, last_error, updated_at, sent_at FROM deliveries";
+    const DELIVERY: &'static str = "SELECT id, destination_id, local_path, status, attempts, last_error, updated_at, sent_at, note FROM deliveries";
 
     fn delivery_row(r: &rusqlite::Row) -> rusqlite::Result<Delivery> {
-        Ok(Delivery { id: r.get(0)?, destination_id: r.get(1)?, local_path: r.get(2)?, status: r.get(3)?, attempts: r.get(4)?, last_error: r.get(5)?, updated_at: r.get(6)?, sent_at: r.get(7)? })
+        Ok(Delivery { id: r.get(0)?, destination_id: r.get(1)?, local_path: r.get(2)?, status: r.get(3)?, attempts: r.get(4)?, last_error: r.get(5)?, updated_at: r.get(6)?, sent_at: r.get(7)?, note: r.get(8)? })
     }
 
     /// The most recently touched deliveries, newest first.
@@ -439,6 +447,12 @@ impl Db {
              WHERE id = ?1",
             params![id, status, error, attempted as i64],
         )?;
+        Ok(())
+    }
+
+    /// Keep what the destination answered to the send that just succeeded.
+    pub fn set_delivery_note(&self, id: i64, note: Option<&str>) -> Result<()> {
+        self.0.lock().unwrap().execute("UPDATE deliveries SET note = ?2 WHERE id = ?1", params![id, note])?;
         Ok(())
     }
 
@@ -522,8 +536,9 @@ mod tests {
         let a = db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap();
         db.set_delivery(a, "sent", None, true).unwrap();
         assert_eq!(db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap(), a); // same row, still sent
+        db.set_delivery_note(a, Some("자동 분류 → 프로젝트 A")).unwrap();
         let sent = db.delivery(a).unwrap();
-        assert_eq!((sent.status.as_str(), sent.attempts, sent.sent_at.is_some()), ("sent", 1, true));
+        assert_eq!((sent.status.as_str(), sent.attempts, sent.sent_at.is_some(), sent.note.as_deref()), ("sent", 1, true, Some("자동 분류 → 프로젝트 A")));
         let b = db.queue_delivery(dest, Path::new("/v/b.m4a")).unwrap();
         db.set_delivery(b, "sending", None, false).unwrap();
         drop(db);
