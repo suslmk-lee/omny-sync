@@ -36,6 +36,7 @@ keyring = { version = "4.2.0", features = ["apple-native-keyring-store"] }
 tauri-plugin-updater = "2.14.1"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 axum = "0.8.9"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "rustls-native-certs", "aws-lc-rs"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

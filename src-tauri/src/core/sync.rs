@@ -55,6 +55,8 @@ pub enum Event<'a> {
     Progress { current: usize, total: usize, name: &'a str },
     /// The recording NotebookLM is working on right now, or `None` once it is done.
     Working(Option<&'a Path>),
+    /// A summary was just written for this recording.
+    Summarized(&'a Path),
 }
 
 /// Local path (relative to the rule's folder) for each file, sanitized and collision-free.
@@ -218,6 +220,9 @@ pub async fn run_jobs(db: &Db, rule: &SyncRule, prompt: &str, jobs: &[Job], emit
                 }
                 let _ = db.set_error(&job.audio, None);
                 emit(Event::Info(format!("{what} 완료: {name}")));
+                if job.summary {
+                    emit(Event::Summarized(&job.audio));
+                }
             }
             Err(e) => {
                 sum.failed += 1;

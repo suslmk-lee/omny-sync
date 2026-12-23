@@ -58,7 +58,36 @@ impl Recording {
 pub struct Db(Mutex<Connection>);
 
 /// Schema version this build reads and writes (`PRAGMA user_version`).
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
+
+/// Somewhere results are sent to. Its secret (webhook URL, password) lives in the OS keychain.
+#[derive(Clone, Serialize)]
+pub struct Destination {
+    pub id: i64,
+    /// "slack" or "email".
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Kind-specific settings and routing, as JSON (`deliver::Config`).
+    pub config: String,
+}
+
+/// One recording's trip to one destination. There is at most one per pair, which is what
+/// keeps anything from being sent twice by accident.
+#[derive(Clone, Serialize)]
+pub struct Delivery {
+    pub id: i64,
+    pub destination_id: i64,
+    pub local_path: String,
+    /// pending (waiting for approval or for the next send round), sending, sent,
+    /// failed (will be retried), stopped (needs the user), unknown (interrupted mid-send), skipped.
+    pub status: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    /// Unix seconds.
+    pub updated_at: i64,
+    pub sent_at: Option<i64>,
+}
 
 fn has_table(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |_| Ok(())).optional()?.is_some())
@@ -112,8 +141,36 @@ fn migrate_to_v1(conn: &mut Connection, existed: bool) -> Result<()> {
             tx.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('summary_prompt', ?1)", params![prompt])?;
         }
     }
-    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA}"))?;
+    tx.execute_batch("PRAGMA user_version = 1")?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Version 2 adds destinations and the record of what was sent where.
+fn migrate_to_v2(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(
+        "BEGIN;
+         CREATE TABLE IF NOT EXISTS destinations (
+             id      INTEGER PRIMARY KEY AUTOINCREMENT,
+             kind    TEXT NOT NULL,
+             name    TEXT NOT NULL,
+             enabled INTEGER NOT NULL DEFAULT 1,
+             config  TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS deliveries (
+             id             INTEGER PRIMARY KEY AUTOINCREMENT,
+             destination_id INTEGER NOT NULL,
+             local_path     TEXT NOT NULL,
+             status         TEXT NOT NULL,
+             attempts       INTEGER NOT NULL DEFAULT 0,
+             last_error     TEXT,
+             updated_at     INTEGER NOT NULL DEFAULT (unixepoch()),
+             sent_at        INTEGER,
+             UNIQUE (destination_id, local_path)
+         );
+         PRAGMA user_version = 2;
+         COMMIT;",
+    )?;
     Ok(())
 }
 
@@ -141,16 +198,22 @@ impl Db {
                  value TEXT NOT NULL
              );",
         )?;
-        if version < 1 {
-            if existed {
-                // Keep the pre-migration data next to the database, in case anything goes wrong.
-                let backup = path.with_extension("db.v0.bak");
-                if !backup.exists() {
-                    conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]).context("이전 데이터 백업 실패")?;
-                }
+        if version < SCHEMA && existed {
+            // Keep the pre-migration data next to the database, in case anything goes wrong.
+            let backup = path.with_extension(format!("db.v{version}.bak"));
+            if !backup.exists() {
+                conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]).context("이전 데이터 백업 실패")?;
             }
+        }
+        if version < 1 {
             migrate_to_v1(&mut conn, existed).context("데이터 구조 변경 실패")?;
         }
+        if version < 2 {
+            migrate_to_v2(&mut conn).context("데이터 구조 변경 실패")?;
+        }
+        // A send that was cut off (crash, quit) may or may not have gone out. Don't guess:
+        // leave it for the user to look at instead of sending it again.
+        conn.execute("UPDATE deliveries SET status = 'unknown', last_error = '전송 도중 앱이 종료되어 결과를 알 수 없습니다' WHERE status = 'sending'", [])?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -309,6 +372,76 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ---- Destinations and deliveries ------------------------------------------------------
+
+    pub fn destinations(&self) -> Result<Vec<Destination>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, kind, name, enabled, config FROM destinations ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok(Destination { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, enabled: r.get(3)?, config: r.get(4)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn destination(&self, id: i64) -> Result<Destination> {
+        self.destinations()?.into_iter().find(|d| d.id == id).with_context(|| format!("전송 대상 {id}가 없습니다"))
+    }
+
+    /// Insert (`id` 0) or update; returns the id.
+    pub fn save_destination(&self, d: &Destination) -> Result<i64> {
+        let conn = self.0.lock().unwrap();
+        if d.id == 0 {
+            conn.execute("INSERT INTO destinations (kind, name, enabled, config) VALUES (?1, ?2, ?3, ?4)", params![d.kind, d.name, d.enabled, d.config])?;
+            Ok(conn.last_insert_rowid())
+        } else {
+            conn.execute("UPDATE destinations SET name = ?2, enabled = ?3, config = ?4 WHERE id = ?1", params![d.id, d.name, d.enabled, d.config])?;
+            Ok(d.id)
+        }
+    }
+
+    pub fn delete_destination(&self, id: i64) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("DELETE FROM deliveries WHERE destination_id = ?1", params![id])?;
+        conn.execute("DELETE FROM destinations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    const DELIVERY: &'static str = "SELECT id, destination_id, local_path, status, attempts, last_error, updated_at, sent_at FROM deliveries";
+
+    fn delivery_row(r: &rusqlite::Row) -> rusqlite::Result<Delivery> {
+        Ok(Delivery { id: r.get(0)?, destination_id: r.get(1)?, local_path: r.get(2)?, status: r.get(3)?, attempts: r.get(4)?, last_error: r.get(5)?, updated_at: r.get(6)?, sent_at: r.get(7)? })
+    }
+
+    /// The most recently touched deliveries, newest first.
+    pub fn deliveries(&self, limit: u32) -> Result<Vec<Delivery>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("{} ORDER BY updated_at DESC, id DESC LIMIT ?1", Self::DELIVERY))?;
+        let rows = stmt.query_map(params![limit], Self::delivery_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delivery(&self, id: i64) -> Result<Delivery> {
+        self.0.lock().unwrap().query_row(&format!("{} WHERE id = ?1", Self::DELIVERY), params![id], Self::delivery_row).optional()?.context("전송 기록이 없습니다")
+    }
+
+    /// Make sure a delivery exists for this pair and return its id. An existing one is left
+    /// exactly as it is, whatever its status: that is the duplicate protection.
+    pub fn queue_delivery(&self, destination_id: i64, local_path: &Path) -> Result<i64> {
+        let conn = self.0.lock().unwrap();
+        let path = local_path.to_string_lossy();
+        conn.execute("INSERT OR IGNORE INTO deliveries (destination_id, local_path, status) VALUES (?1, ?2, 'pending')", params![destination_id, path])?;
+        Ok(conn.query_row("SELECT id FROM deliveries WHERE destination_id = ?1 AND local_path = ?2", params![destination_id, path], |r| r.get(0))?)
+    }
+
+    /// Record how a delivery stands now. `attempted` counts a send attempt.
+    pub fn set_delivery(&self, id: i64, status: &str, error: Option<&str>, attempted: bool) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "UPDATE deliveries SET status = ?2, last_error = ?3, attempts = attempts + ?4, updated_at = unixepoch(),
+                 sent_at = CASE WHEN ?2 = 'sent' THEN unixepoch() ELSE sent_at END
+             WHERE id = ?1",
+            params![id, status, error, attempted as i64],
+        )?;
+        Ok(())
+    }
+
     // ---- Settings ------------------------------------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -353,6 +486,7 @@ mod tests {
 
         let db = Db::open(&path).unwrap();
         assert!(dir.join("omni-sync.db.v0.bak").exists());
+        assert!(!dir.join("omni-sync.db.v1.bak").exists()); // one backup per upgrade, from where it started
         let rules = db.rules().unwrap();
         assert_eq!(rules.len(), 1);
         let r = &rules[0];
@@ -382,6 +516,21 @@ mod tests {
         }
         let log = db.activity(5000).unwrap();
         assert_eq!((log.len(), log.last().unwrap().message.as_str()), (2000, "m2004"));
+
+        // Deliveries: one per (destination, recording), and an interrupted send is never retried blindly.
+        let dest = db.save_destination(&Destination { id: 0, kind: "slack".into(), name: "팀 채널".into(), enabled: true, config: "{}".into() }).unwrap();
+        let a = db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap();
+        db.set_delivery(a, "sent", None, true).unwrap();
+        assert_eq!(db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap(), a); // same row, still sent
+        let sent = db.delivery(a).unwrap();
+        assert_eq!((sent.status.as_str(), sent.attempts, sent.sent_at.is_some()), ("sent", 1, true));
+        let b = db.queue_delivery(dest, Path::new("/v/b.m4a")).unwrap();
+        db.set_delivery(b, "sending", None, false).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.delivery(b).unwrap().status, "unknown");
+        db.delete_destination(dest).unwrap();
+        assert!(db.deliveries(10).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

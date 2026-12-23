@@ -2,6 +2,7 @@ mod api;
 mod connectors;
 mod core;
 mod db;
+mod deliver;
 mod files;
 mod models;
 
@@ -37,6 +38,9 @@ struct AppState {
     syncing: AtomicBool,
     /// The recording NotebookLM is working on right now.
     working: Mutex<Option<PathBuf>>,
+    /// Held while sending to a destination, so nothing is ever sent twice at once.
+    delivering: tokio::sync::Mutex<()>,
+    http: reqwest::Client,
     /// Stops the local API server when sent (or dropped).
     api_stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Why the API server is not running although it is switched on.
@@ -190,8 +194,9 @@ fn delete_rule(state: State<AppState>, id: i64) -> Result<(), String> {
 
 // ---- Syncing -----------------------------------------------------------------------------
 
-/// Forward engine events to the window.
-fn forward(app: &AppHandle, event: Event) {
+/// Forward engine events to the window. With `queue_for`, a fresh summary is also lined up
+/// for that rule's destinations; a summary the user redid by hand never is.
+fn forward(app: &AppHandle, event: Event, queue_for: Option<i64>) {
     match event {
         Event::Info(m) => log(app, "info", m),
         Event::Error(m) => log(app, "error", m),
@@ -201,6 +206,11 @@ fn forward(app: &AppHandle, event: Event) {
         Event::Working(path) => {
             *app.state::<AppState>().working.lock().unwrap() = path.map(Into::into);
             let _ = app.emit("files-changed", ());
+        }
+        Event::Summarized(audio) => {
+            if let Some(rule_id) = queue_for {
+                queue_deliveries(app, rule_id, audio);
+            }
         }
     }
 }
@@ -250,12 +260,14 @@ fn migrate(app: &AppHandle, rule: &SyncRule) {
 /// Sync one rule.
 async fn run_rule(app: &AppHandle, rule: &SyncRule) -> Result<Summary, String> {
     let state = app.state::<AppState>();
-    exclusive(app, &format!("동기화 [{}]", rule.display_name()), async {
+    let res = exclusive(app, &format!("동기화 [{}]", rule.display_name()), async {
         migrate(app, rule);
         let conn = connector(&state, rule.account_id)?;
-        sync::run(&state.db, conn.as_ref(), rule, &summary_prompt(&state.db), &|e| forward(app, e)).await
+        sync::run(&state.db, conn.as_ref(), rule, &summary_prompt(&state.db), &|e| forward(app, e, Some(rule.id))).await
     })
-    .await
+    .await;
+    flush_deliveries(app).await;
+    res
 }
 
 /// Sync one rule, or every enabled rule in turn. A rule that fails doesn't stop the others.
@@ -354,7 +366,7 @@ async fn reprocess_file(app: AppHandle, rule_id: i64, path: String, what: String
     };
     let sum = exclusive(&app, label, async {
         let mut sum = Summary::default();
-        sync::run_jobs(&state.db, &rule, &summary_prompt(&state.db), job.as_slice(), &|e| forward(&app, e), &mut sum).await;
+        sync::run_jobs(&state.db, &rule, &summary_prompt(&state.db), job.as_slice(), &|e| forward(&app, e, None), &mut sum).await;
         Ok(sum)
     })
     .await?;
@@ -394,6 +406,289 @@ async fn check_engine() -> transcribe::EngineStatus {
 #[tauri::command]
 fn get_activity(state: State<AppState>, limit: Option<u32>) -> Result<Vec<db::Activity>, String> {
     state.db.activity(limit.unwrap_or(300)).map_err(err)
+}
+
+// ---- Sending to destinations -------------------------------------------------------------
+
+const MAX_ATTEMPTS: i64 = 5;
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A failed delivery is retried after 1, 2, 4 and 8 minutes.
+fn retry_due(attempts: i64, updated_at: i64, now: i64) -> bool {
+    now - updated_at >= 60 * (1 << (attempts - 1).clamp(0, 10))
+}
+
+fn destination_secret(id: i64) -> anyhow::Result<keyring::Entry> {
+    Ok(keyring::Entry::new("omni-sync", &format!("destination:{id}"))?)
+}
+
+/// What would be sent about a recording right now.
+fn message_for(state: &AppState, audio: &Path, include_transcript: bool) -> anyhow::Result<deliver::Message> {
+    let read = |path: PathBuf| std::fs::read_to_string(path).ok().filter(|t| !t.trim().is_empty());
+    let summary = read(transcribe::summary_path(audio)).ok_or_else(|| anyhow::anyhow!("이 녹음에는 아직 요약이 없습니다"))?;
+    let filename = audio.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let rules = state.db.rules()?;
+    let rule = rules.iter().find(|r| !r.local_path.trim().is_empty() && audio.starts_with(r.local_path.trim()));
+    Ok(deliver::Message {
+        title: state.db.recording(audio)?.title().map_or_else(|| filename.clone(), str::to_owned),
+        rule_name: rule.map(SyncRule::display_name).unwrap_or_default(),
+        filename,
+        summary,
+        transcript: include_transcript.then(|| read(transcribe::transcript_path(audio))).flatten(),
+    })
+}
+
+/// A summary was just made under `rule_id`: line it up for every destination that takes that
+/// rule. Destinations in approval mode keep it waiting; the others send on the next flush.
+fn queue_deliveries(app: &AppHandle, rule_id: i64, audio: &Path) {
+    let state = app.state::<AppState>();
+    for dest in state.db.destinations().unwrap_or_default() {
+        let config = deliver::Config::parse(&dest.config);
+        if dest.enabled && config.covers(rule_id) && state.db.queue_delivery(dest.id, audio).is_ok() && !config.auto {
+            log(app, "info", format!("전송 승인 대기 :: {} → {}", audio.file_name().unwrap_or_default().to_string_lossy(), dest.name));
+        }
+    }
+    let _ = app.emit("deliveries-changed", ());
+}
+
+/// Send one delivery and record the outcome.
+async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _one_at_a_time = state.delivering.lock().await;
+    let delivery = state.db.delivery(id).map_err(err)?;
+    let dest = state.db.destination(delivery.destination_id).map_err(err)?;
+    if !dest.enabled {
+        return Err(format!("전송 대상 '{}'이(가) 꺼져 있습니다", dest.name));
+    }
+    let config = deliver::Config::parse(&dest.config);
+    let audio = PathBuf::from(&delivery.local_path);
+    let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
+
+    let prepared = message_for(&state, &audio, config.include_transcript)
+        .and_then(|msg| Ok((msg, destination_secret(dest.id)?.get_password().map_err(|_| anyhow::anyhow!("저장된 접속 정보를 읽을 수 없습니다. 전송 대상을 다시 저장해 주세요."))?)));
+    let result = match prepared {
+        Err(e) => Err(deliver::SendError { permanent: true, message: format!("{e:#}") }),
+        Ok((msg, secret)) => {
+            // Marked before the network call: if the app dies in between, the delivery shows
+            // up as "unknown" instead of being sent a second time.
+            state.db.set_delivery(id, "sending", None, false).map_err(err)?;
+            deliver::send(&state.http, &dest.kind, &config, &secret, &msg).await
+        }
+    };
+    let outcome = match result {
+        Ok(()) => {
+            state.db.set_delivery(id, "sent", None, true).map_err(err)?;
+            log(app, "info", format!("전송 완료 :: {name} → {}", dest.name));
+            Ok(())
+        }
+        Err(e) => {
+            let status = if e.permanent || delivery.attempts + 1 >= MAX_ATTEMPTS { "stopped" } else { "failed" };
+            state.db.set_delivery(id, status, Some(&e.message), true).map_err(err)?;
+            let next = if status == "failed" { "잠시 뒤 다시 시도합니다" } else { "내보내기에서 확인해 주세요" };
+            log(app, "error", format!("전송 실패 :: {name} → {} :: {} ({next})", dest.name, e.message));
+            Err(e.message)
+        }
+    };
+    let _ = app.emit("deliveries-changed", ());
+    outcome
+}
+
+/// Send what is ready to go without asking: new items for automatic destinations, and
+/// failed ones whose retry time has come.
+async fn flush_deliveries(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let destinations: HashMap<i64, db::Destination> = state.db.destinations().unwrap_or_default().into_iter().map(|d| (d.id, d)).collect();
+    for d in state.db.deliveries(1000).unwrap_or_default() {
+        let Some(dest) = destinations.get(&d.destination_id).filter(|dest| dest.enabled) else { continue };
+        let ready = match d.status.as_str() {
+            "pending" => deliver::Config::parse(&dest.config).auto,
+            "failed" => retry_due(d.attempts, d.updated_at, now()),
+            _ => false,
+        };
+        if ready {
+            let _ = send_one(app, d.id).await;
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DestinationView {
+    id: i64,
+    kind: String,
+    name: String,
+    enabled: bool,
+    config: deliver::Config,
+    has_secret: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct DestinationInput {
+    id: i64,
+    kind: String,
+    name: String,
+    enabled: bool,
+    config: deliver::Config,
+}
+
+#[tauri::command]
+fn list_destinations(state: State<AppState>) -> Result<Vec<DestinationView>, String> {
+    Ok(state
+        .db
+        .destinations()
+        .map_err(err)?
+        .into_iter()
+        .map(|d| DestinationView {
+            config: deliver::Config::parse(&d.config),
+            // Asked without reading the secret itself, so listing never opens a keychain prompt.
+            has_secret: state.db.get_setting(&format!("destination:{}:secret", d.id)).ok().flatten().is_some(),
+            id: d.id,
+            kind: d.kind,
+            name: d.name,
+            enabled: d.enabled,
+        })
+        .collect())
+}
+
+/// Create or change a destination. `secret` (webhook URL or SMTP password) is only needed
+/// when it is new or being replaced.
+#[tauri::command]
+fn save_destination(state: State<AppState>, destination: DestinationInput, secret: Option<String>) -> Result<i64, String> {
+    let secret = secret.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let mut config = destination.config;
+    config.to = config.to.iter().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+    let name = destination.name.trim();
+    if name.is_empty() {
+        return Err("이름을 입력해 주세요".into());
+    }
+    let existing = if destination.id == 0 { None } else { Some(state.db.destination(destination.id).map_err(err)?) };
+    if existing.is_none() && secret.is_none() && (destination.kind == "slack" || !config.username.trim().is_empty()) {
+        return Err(if destination.kind == "slack" { "Webhook 주소를 입력해 주세요" } else { "SMTP 비밀번호를 입력해 주세요" }.into());
+    }
+    deliver::validate(&destination.kind, &config, secret.as_deref())?;
+
+    // A passed test only counts for the settings it was run with.
+    let before = existing.as_ref().map(|d| deliver::Config::parse(&d.config));
+    let same_route = before.as_ref().is_some_and(|b| secret.is_none() && (&b.host, b.port, &b.username, &b.from, &b.to) == (&config.host, config.port, &config.username, &config.from, &config.to));
+    config.tested = same_route && before.is_some_and(|b| b.tested);
+    if config.auto && !config.tested {
+        return Err("자동 전송은 시험 전송이 성공한 뒤에 켤 수 있습니다. 먼저 '확인 후 전송'으로 저장하고 시험 전송을 해 주세요.".into());
+    }
+    let kind = existing.map_or(destination.kind, |d| d.kind);
+    let id = state
+        .db
+        .save_destination(&db::Destination { id: destination.id, kind, name: name.into(), enabled: destination.enabled, config: serde_json::to_string(&config).map_err(err)? })
+        .map_err(err)?;
+    if let Some(secret) = secret {
+        destination_secret(id).and_then(|e| Ok(e.set_password(&secret)?)).map_err(err)?;
+        state.db.set_setting(&format!("destination:{id}:secret"), "1").map_err(err)?;
+    }
+    Ok(id)
+}
+
+#[tauri::command]
+fn delete_destination(state: State<AppState>, id: i64) -> Result<(), String> {
+    if let Ok(entry) = destination_secret(id) {
+        let _ = entry.delete_credential();
+    }
+    state.db.delete_destination(id).map_err(err)
+}
+
+/// Send a harmless sample, so the user can see where messages land before real ones go out.
+#[tauri::command]
+async fn test_destination(app: AppHandle, id: i64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let dest = state.db.destination(id).map_err(err)?;
+    let mut config = deliver::Config::parse(&dest.config);
+    let secret = destination_secret(id).and_then(|e| Ok(e.get_password()?)).map_err(|_| "저장된 접속 정보를 읽을 수 없습니다. 전송 대상을 다시 저장해 주세요.".to_string())?;
+    let sample = deliver::Message {
+        title: "OmniSync 시험 전송".into(),
+        rule_name: dest.name.clone(),
+        filename: "실제 녹음이 아닙니다".into(),
+        summary: "**한 줄 요약**
+이 메시지가 보이면 전송 설정이 올바른 것입니다.
+
+**핵심 내용**
+* 실제 녹음의 요약은 이런 형식으로 전송됩니다.".into(),
+        transcript: None,
+    };
+    let _one_at_a_time = state.delivering.lock().await;
+    match deliver::send(&state.http, &dest.kind, &config, &secret, &sample).await {
+        Ok(()) => {
+            config.tested = true;
+            state.db.save_destination(&db::Destination { config: serde_json::to_string(&config).map_err(err)?, ..dest.clone() }).map_err(err)?;
+            log(&app, "info", format!("시험 전송 완료 :: {}", dest.name));
+            Ok(())
+        }
+        Err(e) => {
+            log(&app, "error", format!("시험 전송 실패 :: {} :: {}", dest.name, e.message));
+            Err(e.message)
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DeliveryView {
+    #[serde(flatten)]
+    delivery: db::Delivery,
+    destination: String,
+    kind: String,
+    title: String,
+    filename: String,
+}
+
+#[tauri::command]
+fn list_deliveries(state: State<AppState>) -> Result<Vec<DeliveryView>, String> {
+    let destinations: HashMap<i64, db::Destination> = state.db.destinations().map_err(err)?.into_iter().map(|d| (d.id, d)).collect();
+    Ok(state
+        .db
+        .deliveries(200)
+        .map_err(err)?
+        .into_iter()
+        .filter_map(|delivery| {
+            let dest = destinations.get(&delivery.destination_id)?;
+            let path = Path::new(&delivery.local_path);
+            let filename = path.file_name()?.to_string_lossy().into_owned();
+            let title = state.db.recording(path).ok().and_then(|r| r.title().map(str::to_owned)).unwrap_or_else(|| filename.clone());
+            Some(DeliveryView { destination: dest.name.clone(), kind: dest.kind.clone(), title, filename, delivery })
+        })
+        .collect())
+}
+
+/// Exactly what a waiting delivery would send.
+#[tauri::command]
+fn preview_delivery(state: State<AppState>, id: i64) -> Result<String, String> {
+    let delivery = state.db.delivery(id).map_err(err)?;
+    let dest = state.db.destination(delivery.destination_id).map_err(err)?;
+    let msg = message_for(&state, Path::new(&delivery.local_path), deliver::Config::parse(&dest.config).include_transcript).map_err(err)?;
+    Ok(deliver::preview(&dest.kind, &msg))
+}
+
+/// Approve a waiting delivery, or send one again.
+#[tauri::command]
+async fn send_delivery(app: AppHandle, id: i64) -> Result<(), String> {
+    send_one(&app, id).await
+}
+
+/// Decline a waiting delivery; it won't be offered or sent again.
+#[tauri::command]
+fn skip_delivery(app: AppHandle, state: State<AppState>, id: i64) -> Result<(), String> {
+    state.db.set_delivery(id, "skipped", None, false).map_err(err)?;
+    let _ = app.emit("deliveries-changed", ());
+    Ok(())
+}
+
+/// Send a recording from the library to a destination right now.
+#[tauri::command]
+async fn send_now(app: AppHandle, destination_id: i64, rule_id: i64, path: String) -> Result<(), String> {
+    let id = {
+        let state = app.state::<AppState>();
+        let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
+        state.db.queue_delivery(destination_id, &audio).map_err(err)?
+    };
+    send_one(&app, id).await
 }
 
 // ---- Local API ---------------------------------------------------------------------------
@@ -602,6 +897,7 @@ async fn scheduler(handle: AppHandle) {
                 let _ = handle.emit("update-available", info);
             }
         }
+        flush_deliveries(&handle).await; // retries that have come due
         let state = handle.state::<AppState>();
         let Ok(rules) = state.db.rules() else { continue };
         schedules.retain(|id, _| rules.iter().any(|r| r.id == *id));
@@ -655,6 +951,8 @@ pub fn run() {
                 connectors: Default::default(),
                 syncing: AtomicBool::new(false),
                 working: Default::default(),
+                delivering: Default::default(),
+                http: Default::default(),
                 api_stop: Default::default(),
                 api_error: Default::default(),
                 update: Default::default(),
@@ -735,6 +1033,15 @@ pub fn run() {
             set_summary_prompt,
             check_engine,
             get_activity,
+            list_destinations,
+            save_destination,
+            delete_destination,
+            test_destination,
+            list_deliveries,
+            preview_delivery,
+            send_delivery,
+            skip_delivery,
+            send_now,
             get_api,
             set_api,
             renew_api_token,
@@ -772,5 +1079,12 @@ mod tests {
         assert!(overlaps(Path::new("/a"), Path::new("/a")));
         assert!(!overlaps(Path::new("/a/b"), Path::new("/a/bc")));
         assert!(!overlaps(Path::new("/a"), Path::new(""))); // a rule without a folder yet
+    }
+
+    #[test]
+    fn failed_deliveries_wait_longer_each_time() {
+        assert!(!retry_due(1, 1000, 1059) && retry_due(1, 1000, 1060));
+        assert!(!retry_due(3, 1000, 1239) && retry_due(3, 1000, 1240));
+        assert!(retry_due(0, 1000, 1060)); // never attempted counts like the first retry
     }
 }

@@ -112,16 +112,32 @@ pub struct Item {
     /// "processing", "failed", "pending", or nothing when there is nothing left to do.
     pub status: Option<&'static str>,
     pub error: Option<String>,
+    /// Where this recording has been sent, or is waiting to be.
+    pub deliveries: Vec<Sent>,
+}
+
+#[derive(Serialize)]
+pub struct Sent {
+    pub id: i64,
+    pub destination_id: i64,
+    pub status: String,
+    pub sent_at: Option<i64>,
 }
 
 /// Every rule's folder as the UI and the API see it, newest first. `working` is the
 /// recording being transcribed right now, if any.
 pub fn library(db: &Db, rules: &[SyncRule], working: Option<&Path>) -> Vec<Item> {
+    let mut sent: std::collections::HashMap<String, Vec<Sent>> = Default::default();
+    for d in db.deliveries(5000).unwrap_or_default() {
+        sent.entry(d.local_path).or_default().push(Sent { id: d.id, destination_id: d.destination_id, status: d.status, sent_at: d.sent_at });
+    }
+    let sent = std::cell::RefCell::new(sent);
     let mut items: Vec<Item> = rules
         .iter()
         .filter(|rule| !rule.local_path.trim().is_empty())
         .flat_map(|rule| {
             let root = Path::new(rule.local_path.trim());
+            let sent = &sent;
             list(root).into_iter().map(move |file| {
                 let abs = root.join(&file.path);
                 let rec = db.recording(&abs).unwrap_or_default();
@@ -145,6 +161,7 @@ pub fn library(db: &Db, rules: &[SyncRule], working: Option<&Path>) -> Vec<Item>
                     title_ai: rec.title_ai,
                     error: rec.error.filter(|_| status == Some("failed")),
                     status,
+                    deliveries: sent.borrow_mut().remove(abs.to_string_lossy().as_ref()).unwrap_or_default(),
                     file,
                 }
             })
