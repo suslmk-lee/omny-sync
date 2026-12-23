@@ -58,6 +58,32 @@ notebooklm login
 - 요약 지시문은 규칙에서 수정 가능. 이미 만든 요약은 바뀌지 않으므로 다시 만들려면 `.summary.md`를 지운다
 - 로그인 세션이 만료되면 로그에 `전사 불가`가 남는다 → `notebooklm login` 다시 실행
 
+## 제목
+
+- 전사할 때 NotebookLM이 내용 기준으로 제목을 붙인다 (요약과 같은 질문으로 함께 받음)
+- `파일` 탭에서 `제목 수정`으로 바꿀 수 있다. 직접 쓴 제목은 다시 전사해도 유지되고, 비우면 AI 제목으로 돌아간다
+- 제목은 앱 DB에 저장한다. 실제 파일 이름은 바꾸지 않는다
+
+## 로컬 API
+
+`연동` 탭에서 켠다. 127.0.0.1에서만 열리고, 조회 전용이며, 앱이 켜져 있을 때만 응답한다.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:47615/v1/recordings
+```
+
+| 요청 | 내용 |
+| --- | --- |
+| `GET /v1/recordings` | 목록 :: `?q=검색어`, `?since=2026-12-23T00:00:00Z` |
+| `GET /v1/recordings/{id}` | 제목 · 전사 · 요약 전체 |
+| `GET /v1/recordings/{id}/transcript` | 전사문 (`text/plain`) |
+| `GET /v1/recordings/{id}/summary` | 요약 (`text/markdown`) |
+| `GET /v1/health` | 동작 확인, 앱 버전 |
+
+- 인증 :: 모든 요청에 `Authorization: Bearer <토큰>`. 토큰은 OS 키체인에 보관하고 `연동` 탭에서 복사 · 재발급
+- `id` :: Drive 파일 ID. 앱이 내려받은 음성만 나온다
+- 오류 :: `{"error": {"code", "message"}}` 형식. 401 `unauthorized`, 403 `forbidden_host`, 404 `not_found` · `not_ready`, 400 `invalid_since`
+
 ## 릴리스 · 자동 업데이트
 
 ```sh
