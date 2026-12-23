@@ -1,6 +1,6 @@
 [package]
 name = "omni-sync"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cloud folder to local sync"
 edition = "2024"
 
