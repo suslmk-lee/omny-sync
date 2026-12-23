@@ -80,8 +80,14 @@ pub struct SyncRule {
     pub interval_minutes: u64,
     /// Write a `.txt` transcript next to each audio file (via NotebookLM).
     pub transcribe: bool,
+    /// Also write a `.summary.md` next to each transcribed audio file.
+    pub summarize: bool,
+    /// What NotebookLM is asked to produce the summary.
+    pub summary_prompt: String,
     pub filter: FileFilter,
 }
+
+pub const DEFAULT_SUMMARY_PROMPT: &str = "이 녹음의 내용을 한국어로 요약해 주세요.\n형식: 한 줄 요약, 핵심 내용 3~5개 항목, 결정 사항과 할 일(있는 경우만).";
 
 impl Default for SyncRule {
     fn default() -> Self {
@@ -93,6 +99,8 @@ impl Default for SyncRule {
             keep_hierarchy: true,
             interval_minutes: 0,
             transcribe: false,
+            summarize: false,
+            summary_prompt: DEFAULT_SUMMARY_PROMPT.into(),
             filter: FileFilter::default(),
         }
     }

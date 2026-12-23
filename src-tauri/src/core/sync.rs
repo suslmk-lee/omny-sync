@@ -8,7 +8,7 @@ use std::{
 use anyhow::{bail, Result};
 use serde::Serialize;
 
-use super::transcribe::{is_audio, transcript_path, Transcriber};
+use super::transcribe::{is_audio, summary_path, transcript_path, Transcriber};
 use crate::{
     connectors::StorageConnector,
     db::{Db, Download},
@@ -21,6 +21,22 @@ pub struct Summary {
     pub skipped: usize,
     pub failed: usize,
     pub transcribed: usize,
+    pub summarized: usize,
+}
+
+/// NotebookLM work still owed for one recording that is on disk.
+struct Job {
+    audio: PathBuf,
+    transcript: bool,
+    summary: bool,
+}
+
+fn job_for(audio: &Path, rule: &SyncRule) -> Option<Job> {
+    if !rule.transcribe || !is_audio(audio) {
+        return None;
+    }
+    let job = Job { audio: audio.to_path_buf(), transcript: !transcript_path(audio).exists(), summary: rule.summarize && !summary_path(audio).exists() };
+    (job.transcript || job.summary).then_some(job)
 }
 
 /// What the engine reports while it runs; the app turns these into UI events.
@@ -82,18 +98,15 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
     emit(Event::Info(format!("대상 파일 {total}개")));
 
     let mut sum = Summary::default();
-    // Audio that is on disk but has no transcript yet: fresh downloads, earlier failures,
-    // and files downloaded before the option was switched on.
-    let mut untranscribed = Vec::new();
+    // Recordings on disk that still lack a transcript or summary: fresh downloads, earlier
+    // failures, and files downloaded before the options were switched on.
+    let mut jobs = Vec::new();
     for (i, (file, rel)) in files.iter().zip(&paths).enumerate() {
         emit(Event::Progress { current: i + 1, total, name: &file.name });
         let dest = root.join(rel);
-        let wants_transcript = rule.transcribe && is_audio(&dest);
         if !needs_download(db.get_download(source_type, &file.id)?.as_ref(), file, &dest) {
             sum.skipped += 1;
-            if wants_transcript && !transcript_path(&dest).exists() {
-                untranscribed.push(dest);
-            }
+            jobs.extend(job_for(&dest, rule));
             continue;
         }
         // Download next to the target and rename, so an interrupted run never leaves a
@@ -116,11 +129,12 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
             Ok(()) => {
                 sum.downloaded += 1;
                 emit(Event::Info(format!("다운로드 완료: {}", rel.display())));
-                if wants_transcript {
-                    // A re-downloaded recording makes any old transcript stale.
+                if rule.transcribe && is_audio(&dest) {
+                    // A re-downloaded recording makes any old transcript and summary stale.
                     let _ = tokio::fs::remove_file(transcript_path(&dest)).await;
-                    untranscribed.push(dest);
+                    let _ = tokio::fs::remove_file(summary_path(&dest)).await;
                 }
+                jobs.extend(job_for(&dest, rule));
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -130,27 +144,40 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
         }
     }
 
-    // Transcribe after all downloads, so slow transcription never delays getting the files.
+    // NotebookLM work comes after all downloads, so it never delays getting the files.
     // Failures count as failed, which makes the scheduler come back for them.
-    if !untranscribed.is_empty() {
-        emit(Event::Info(format!("전사 대상 {}개", untranscribed.len())));
+    if !jobs.is_empty() {
+        emit(Event::Info(format!("전사 · 요약 대상 {}개", jobs.len())));
         match Transcriber::connect().await {
             Err(e) => {
-                sum.failed += untranscribed.len();
+                sum.failed += jobs.len();
                 emit(Event::Error(format!("전사 불가 :: {e:#}")));
             }
             Ok(t) => {
-                for (i, audio) in untranscribed.iter().enumerate() {
-                    let name = audio.strip_prefix(&root).unwrap_or(audio).display();
-                    emit(Event::Progress { current: i + 1, total: untranscribed.len(), name: &format!("전사 중 · {name}") });
-                    match t.transcribe(audio, &transcript_path(audio)).await {
-                        Ok(()) => {
-                            sum.transcribed += 1;
-                            emit(Event::Info(format!("전사 완료: {name}")));
-                        }
+                let prompt = match rule.summary_prompt.trim() {
+                    "" => crate::models::DEFAULT_SUMMARY_PROMPT,
+                    p => p,
+                };
+                for (i, job) in jobs.iter().enumerate() {
+                    let name = job.audio.strip_prefix(&root).unwrap_or(&job.audio).display().to_string();
+                    let what = match (job.transcript, job.summary) {
+                        (true, true) => "전사 · 요약",
+                        (true, false) => "전사",
+                        _ => "요약",
+                    };
+                    emit(Event::Progress { current: i + 1, total: jobs.len(), name: &format!("{what} 중 · {name}") });
+                    let (txt, md) = (transcript_path(&job.audio), summary_path(&job.audio));
+                    // With the transcript already there, summarize its text instead of re-uploading audio.
+                    let upload = if job.transcript { &job.audio } else { &txt };
+                    let res = t.process(upload, job.transcript.then_some(txt.as_path()), job.summary.then_some((md.as_path(), prompt))).await;
+                    // Count what actually landed on disk: a failed summary still leaves the transcript.
+                    sum.transcribed += usize::from(job.transcript && txt.exists());
+                    sum.summarized += usize::from(job.summary && md.exists());
+                    match res {
+                        Ok(()) => emit(Event::Info(format!("{what} 완료: {name}"))),
                         Err(e) => {
                             sum.failed += 1;
-                            emit(Event::Error(format!("전사 실패: {name} :: {e:#}")));
+                            emit(Event::Error(format!("{what} 실패: {name} :: {e:#}")));
                         }
                     }
                 }
