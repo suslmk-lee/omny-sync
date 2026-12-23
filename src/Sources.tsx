@@ -18,6 +18,7 @@ const newRule = (accountId: number): Rule => ({
   interval_minutes: 0,
   transcribe: false,
   summarize: false,
+  keep_deleted: false,
   filter: { extensions: [], max_size_mb: 0, exclude: [], recent_days: 0, export: "office" },
 });
 
@@ -116,10 +117,16 @@ function RuleEditor({ initial, overview, onClose }: { initial: Rule; overview: O
           </Field>
         </div>
         <p className="text-xs text-slate-500">0 = 크기 제한 없음 · 전체 기간 · 수동 동기화. 최근 N일은 저장소에 추가되거나 수정된 날 기준입니다.</p>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={rule.keep_hierarchy} onChange={(e) => setRule({ ...rule, keep_hierarchy: e.target.checked })} />
-          하위 폴더 구조 유지
-        </label>
+        <div className="flex items-center gap-5 text-sm">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={rule.keep_hierarchy} onChange={(e) => setRule({ ...rule, keep_hierarchy: e.target.checked })} />
+            하위 폴더 구조 유지
+          </label>
+          <label className="flex items-center gap-2" title="꺼 두면, 로컬에서 지운 파일을 다음 동기화 때 다시 받습니다. 원격에서 파일이 바뀌면 어느 쪽이든 새로 받습니다.">
+            <input type="checkbox" checked={rule.keep_deleted} onChange={(e) => setRule({ ...rule, keep_deleted: e.target.checked })} />
+            로컬에서 지운 파일은 다시 받지 않기
+          </label>
+        </div>
       </fieldset>
 
       {provider?.id === "gdrive" && (

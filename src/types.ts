@@ -9,6 +9,7 @@ export type Rule = {
   interval_minutes: number;
   transcribe: boolean;
   summarize: boolean;
+  keep_deleted: boolean;
   filter: { extensions: string[]; max_size_mb: number; exclude: string[]; recent_days: number; export: "office" | "pdf" | "skip" };
 };
 export type Field = { key: string; label: string; secret: boolean };
@@ -22,7 +23,7 @@ export type Provider = {
   location_hint: string;
 };
 export type Account = { id: number; provider: string; label: string; connected: boolean; identity: string | null; configured: boolean; rules: number };
-export type Overview = { syncing: boolean; providers: Provider[]; accounts: Account[]; rules: Rule[] };
+export type Overview = { syncing: boolean; engine_problem: string | null; providers: Provider[]; accounts: Account[]; rules: Rule[] };
 export type Progress = { current: number; total: number; name: string };
 export type Page = "library" | "sources" | "processing" | "export" | "settings";
 

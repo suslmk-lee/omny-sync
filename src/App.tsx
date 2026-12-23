@@ -10,6 +10,7 @@ import Processing from "./Processing";
 import Sources from "./Sources";
 import { Overview, Page, Progress } from "./types";
 import { useUpdater } from "./Updater";
+import Welcome from "./Welcome";
 import { btn, btnGhost, card } from "./ui";
 
 const PAGES: { id: Page; label: string; hint: string; icon: string }[] = [
@@ -28,6 +29,8 @@ export default function App() {
   const [stamp, setStamp] = useState(0); // bumped when the synced folders may have changed
   const [error, setError] = useState("");
   const [waiting, setWaiting] = useState(0); // deliveries awaiting approval
+  const [fileCount, setFileCount] = useState<number | null>(null); // null = not known yet
+  const [prefs, setPrefs] = useState<{ autostart: boolean; notifications: boolean } | null>(null);
   const updater = useUpdater();
 
   const refresh = () =>
@@ -42,7 +45,9 @@ export default function App() {
   useEffect(() => {
     refresh();
     countWaiting();
+    invoke<{ autostart: boolean; notifications: boolean }>("get_preferences").then(setPrefs, () => {});
     const subs = [
+      listen("overview-changed", refresh),
       listen("deliveries-changed", countWaiting),
       listen<Progress>("sync-progress", (e) => setProgress(e.payload)),
       listen("files-changed", () => setStamp((n) => n + 1)),
@@ -56,6 +61,11 @@ export default function App() {
     ];
     return () => subs.forEach((p) => p.then((off) => off()));
   }, []);
+
+  useEffect(() => {
+    invoke<unknown[]>("list_local_files").then((f) => setFileCount(f.length), () => setFileCount(0));
+  }, [stamp]);
+  const setPref = (cmd: string, enabled: boolean) => invoke<{ autostart: boolean; notifications: boolean }>(cmd, { enabled }).then(setPrefs, (e) => setError(String(e)));
 
   if (!overview) return <p className="p-6 text-sm text-slate-500">{error || "불러오는 중…"}</p>;
 
@@ -83,6 +93,7 @@ export default function App() {
                 <path d={p.icon} />
               </svg>
               <span className="flex-1 text-left">{p.label}</span>
+              {p.id === "processing" && overview.engine_problem && <span className="h-2 w-2 rounded-full bg-amber-500" title="전사 엔진을 확인해 주세요" />}
               {p.id === "sources" && disconnected > 0 && <span className="h-2 w-2 rounded-full bg-amber-500" title="연결되지 않은 계정이 있습니다" />}
               {p.id === "export" && waiting > 0 && (
                 <span className="rounded-full bg-blue-600 px-1.5 text-[10px] font-semibold leading-4 text-white" title="승인을 기다리는 전송이 있습니다">{waiting}</span>
@@ -107,7 +118,20 @@ export default function App() {
         <main className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
           {updater.panel}
           <Alert>{error}</Alert>
-          {page === "library" && <Library stamp={stamp} syncing={syncing} hasRules={overview.rules.length > 0} onSetup={() => go("sources")} />}
+          {overview.engine_problem && page !== "processing" && (
+            <div className="flex shrink-0 items-center justify-between gap-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              <span>전사를 진행할 수 없습니다. NotebookLM 로그인이 필요한 것 같습니다.</span>
+              <button className={btnGhost + " !h-7 !px-2 !text-xs"} onClick={() => go("processing")}>처리에서 확인</button>
+            </div>
+          )}
+          {disconnected > 0 && overview.rules.some((r) => r.enabled && !overview.accounts.find((a) => a.id === r.account_id)?.connected) && page !== "sources" && (
+            <div className="flex shrink-0 items-center justify-between gap-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              <span>저장소 로그인이 만료되었거나 끊겼습니다. 다시 연결할 때까지 그 계정의 규칙은 동기화되지 않습니다.</span>
+              <button className={btnGhost + " !h-7 !px-2 !text-xs"} onClick={() => go("sources")}>소스에서 다시 연결</button>
+            </div>
+          )}
+          {page === "library" && fileCount === 0 && <Welcome overview={overview} hasFiles={false} canSync={runnable && !syncing} onGo={go} onSync={() => sync()} />}
+          {page === "library" && fileCount !== 0 && <Library stamp={stamp} syncing={syncing} hasRules={overview.rules.length > 0} onSetup={() => go("sources")} />}
           {page === "sources" && <Sources overview={overview} syncing={syncing} refresh={refresh} onSync={sync} />}
           {page === "processing" && <Processing />}
           {page === "export" && <Export rules={overview.rules} />}
@@ -120,6 +144,25 @@ export default function App() {
                 </div>
                 <button className={btnGhost} onClick={updater.check}>업데이트 확인</button>
               </section>
+              {prefs && (
+                <section className={card}>
+                  <h2 className="mb-3 text-sm font-semibold">일반</h2>
+                  <label className="flex items-start gap-3 text-sm">
+                    <input type="checkbox" className="mt-1" checked={prefs.autostart} onChange={(e) => setPref("set_autostart", e.target.checked)} />
+                    <span>
+                      Mac을 켤 때 자동으로 실행
+                      <span className="block text-xs text-slate-500">로그인하면 창 없이 메뉴 막대에서 시작해, 정한 주기대로 동기화합니다.</span>
+                    </span>
+                  </label>
+                  <label className="mt-3 flex items-start gap-3 text-sm">
+                    <input type="checkbox" className="mt-1" checked={prefs.notifications} onChange={(e) => setPref("set_notifications", e.target.checked)} />
+                    <span>
+                      알림 받기
+                      <span className="block text-xs text-slate-500">새 파일과 요약, 전송 승인 대기, 로그인 만료나 전송 실패를 알립니다. 녹음 내용은 알림에 넣지 않으며, 창을 보고 있을 때는 알리지 않습니다.</span>
+                    </span>
+                  </label>
+                </section>
+              )}
               <section className={card}>
                 <h2 className="text-sm font-semibold">동작 방식</h2>
                 <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-600">
