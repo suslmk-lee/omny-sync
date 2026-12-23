@@ -163,7 +163,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omni-sync-api-{}", std::process::id()));
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
-        for (name, body) in [("a.m4a", "x"), ("a.txt", "전사 내용"), ("a.summary.md", "**요약**"), ("b.m4a", "x"), ("stray.m4a", "x")] {
+        for (name, body) in [("a.m4a", "x"), ("a.m4a.txt", "전사 내용"), ("a.m4a.summary.md", "**요약**"), ("b.m4a", "x"), ("stray.m4a", "x")] {
             std::fs::write(root.join(name), body).unwrap();
         }
         let db = Arc::new(Db::open(&dir.join("test.db")).unwrap());

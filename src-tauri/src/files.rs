@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::{
     core::{
         sync::job_for,
-        transcribe::{is_audio, summary_path, transcript_path},
+        transcribe::{is_audio, legacy_paths, summary_path, transcript_path},
     },
     db::Db,
     models::SyncRule,
@@ -73,6 +73,25 @@ pub fn list(root: &Path) -> Vec<LocalFile> {
         .collect();
     files.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
     files
+}
+
+/// Move transcripts and summaries from the names used up to 0.1.7 (`memo.txt`) to the
+/// current ones (`memo.m4a.txt`). A file the app downloaded is never touched: a `memo.txt`
+/// that came from the cloud is somebody's document, not our transcript.
+pub fn migrate_sidecars(root: &Path, db: &Db) -> usize {
+    let mut paths = Vec::new();
+    walk(root, &mut paths);
+    let mut moved = 0;
+    for audio in paths.iter().filter(|p| is_audio(p)) {
+        let (old_txt, old_md) = legacy_paths(audio);
+        for (old, new) in [(old_txt, transcript_path(audio)), (old_md, summary_path(audio))] {
+            let ours = old.is_file() && !new.exists() && !matches!(db.file_id_for(&old), Ok(Some(_)) | Err(_));
+            if ours && std::fs::rename(&old, &new).is_ok() {
+                moved += 1;
+            }
+        }
+    }
+    moved
 }
 
 /// A listed file plus what the app knows about it: API id, title, and processing state.
@@ -155,7 +174,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("omni-sync-files-{}", std::process::id()));
         let root = base.join("root");
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        for (name, body) in [("a.m4a", "x"), ("a.txt", "전사"), ("a.summary.md", "요약"), ("sub/b.mp3", "x"), ("notes.txt", "메모"), (".hidden", "x"), ("c.m4a.part", "x")] {
+        for (name, body) in [("a.m4a", "x"), ("a.m4a.txt", "전사"), ("a.m4a.summary.md", "요약"), ("sub/b.mp3", "x"), ("notes.txt", "메모"), (".hidden", "x"), ("c.m4a.part", "x")] {
             std::fs::write(root.join(name), body).unwrap();
         }
         std::fs::write(base.join("secret.txt"), "비밀").unwrap();
@@ -173,5 +192,28 @@ mod tests {
         assert!(read_text(&root, "../secret.txt", "self").is_err());
         assert!(resolve(&root, "/etc/hosts").is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn old_sidecars_move_to_new_names_but_downloaded_files_stay() {
+        use crate::db::Download;
+        let root = std::env::temp_dir().join(format!("omni-sync-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.m4a", "a.txt", "a.summary.md", "b.m4a", "b.txt", "c.mp3", "c.m4a", "c.txt", "d.m4a", "d.txt", "d.m4a.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let db = Db::open(&root.join(".test.db")).unwrap();
+        // b.txt is a real document downloaded from the cloud.
+        db.record_download("gdrive", "idB", &Download { md5: None, modified_time: "t".into(), local_path: root.join("b.txt").to_string_lossy().into_owned() }).unwrap();
+
+        assert_eq!(migrate_sidecars(&root, &db), 3); // a.txt, a.summary.md, c.txt (to one of the two c's)
+        let has = |n: &str| root.join(n).exists();
+        assert!(has("a.m4a.txt") && has("a.m4a.summary.md") && !has("a.txt") && !has("a.summary.md"));
+        assert!(has("b.txt") && !has("b.m4a.txt")); // downloaded file left alone
+        assert!(!has("c.txt") && (has("c.mp3.txt") ^ has("c.m4a.txt"))); // exactly one owner
+        assert_eq!(std::fs::read_to_string(root.join("d.m4a.txt")).unwrap(), "d.m4a.txt"); // never overwritten
+        assert!(has("d.txt"));
+        assert_eq!(migrate_sidecars(&root, &db), 0); // idempotent
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

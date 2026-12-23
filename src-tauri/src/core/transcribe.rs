@@ -23,15 +23,27 @@ pub fn is_audio(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
 }
 
-/// The transcript sits next to the audio: `memo.m4a` → `memo.txt`.
-/// Two recordings that differ only by extension would share one transcript.
-pub fn transcript_path(audio: &Path) -> PathBuf {
-    audio.with_extension("txt")
+fn with_suffix(audio: &Path, suffix: &str) -> PathBuf {
+    let mut name = audio.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
-/// `memo.m4a` → `memo.summary.md`.
+/// The transcript sits next to the audio under its full name: `memo.m4a` → `memo.m4a.txt`.
+/// Keeping the audio extension means `memo.mp3` gets its own, and a real `memo.txt` that
+/// came from the cloud is never mistaken for one.
+pub fn transcript_path(audio: &Path) -> PathBuf {
+    with_suffix(audio, ".txt")
+}
+
+/// `memo.m4a` → `memo.m4a.summary.md`.
 pub fn summary_path(audio: &Path) -> PathBuf {
-    audio.with_extension("summary.md")
+    with_suffix(audio, ".summary.md")
+}
+
+/// Where versions up to 0.1.7 kept these files: (`memo.txt`, `memo.summary.md`).
+pub fn legacy_paths(audio: &Path) -> (PathBuf, PathBuf) {
+    (audio.with_extension("txt"), audio.with_extension("summary.md"))
 }
 
 /// NotebookLM answers carry citation markers like ` [1]` or `[1, 2]`; they point at
@@ -91,6 +103,8 @@ async fn write_atomic(dest: &Path, text: &str) -> Result<()> {
 pub struct Transcriber {
     cli: PathBuf,
     notebook: String,
+    /// Set when an upload could not be deleted; `connect` sweeps such leftovers next time.
+    leftover: std::sync::atomic::AtomicBool,
 }
 
 /// Apps launched from Finder don't inherit the shell's PATH, so look where `uv tool` and
@@ -135,7 +149,28 @@ impl Transcriber {
             Some(id) => id.to_owned(),
             None => json_str(&run(&cli, &["create", NOTEBOOK_TITLE, "--json"], SHORT).await?, "/notebook/id")?,
         };
-        Ok(Self { cli, notebook })
+        let me = Self { cli, notebook, leftover: Default::default() };
+        me.sweep().await;
+        Ok(me)
+    }
+
+    /// Delete everything in the scratch notebook. Nothing is supposed to stay there, so
+    /// whatever is found is an upload an earlier run failed to remove.
+    async fn sweep(&self) {
+        let nb = self.notebook.as_str();
+        let Ok(listed) = run(&self.cli, &["source", "list", "-n", nb, "--json"], SHORT).await else { return };
+        let Ok(listed) = serde_json::from_str::<Value>(&listed) else { return };
+        for id in listed["sources"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()) {
+            match run(&self.cli, &["source", "delete", id, "-n", nb, "-y", "--json"], SHORT).await {
+                Ok(_) => tracing::info!("NotebookLM에 남아 있던 업로드 삭제: {id}"),
+                Err(e) => tracing::warn!("NotebookLM 잔여 업로드 삭제 실패 ({id}): {e:#}"),
+            }
+        }
+    }
+
+    /// True if some upload is known to be still sitting in NotebookLM.
+    pub fn has_leftover(&self) -> bool {
+        self.leftover.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Upload `file` (a recording, or an existing transcript when that is all that is needed)
@@ -190,8 +225,13 @@ impl Transcriber {
             }
         }
         .await;
-        if let Err(e) = run(&self.cli, &["source", "delete", &source, "-n", nb, "-y", "--json"], SHORT).await {
-            tracing::warn!("NotebookLM 소스 삭제 실패 ({source}): {e:#}");
+        let delete = ["source", "delete", &source, "-n", nb, "-y", "--json"];
+        if run(&self.cli, &delete, SHORT).await.is_err() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if let Err(e) = run(&self.cli, &delete, SHORT).await {
+                tracing::warn!("NotebookLM 소스 삭제 실패 ({source}): {e:#}");
+                self.leftover.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         res
     }
@@ -207,8 +247,10 @@ mod tests {
         assert!(is_audio(Path::new("x.mp3")));
         assert!(!is_audio(Path::new("x.txt")));
         assert!(!is_audio(Path::new("m4a")));
-        assert_eq!(transcript_path(Path::new("a/음성 1.m4a")), Path::new("a/음성 1.txt"));
-        assert_eq!(summary_path(Path::new("a/음성 1.m4a")), Path::new("a/음성 1.summary.md"));
+        assert_eq!(transcript_path(Path::new("a/음성 1.m4a")), Path::new("a/음성 1.m4a.txt"));
+        assert_eq!(summary_path(Path::new("a/음성 1.m4a")), Path::new("a/음성 1.m4a.summary.md"));
+        assert_ne!(transcript_path(Path::new("memo.mp3")), transcript_path(Path::new("memo.m4a")));
+        assert_eq!(legacy_paths(Path::new("a/음성 1.m4a")), (PathBuf::from("a/음성 1.txt"), PathBuf::from("a/음성 1.summary.md")));
     }
 
     #[test]
@@ -255,5 +297,23 @@ mod tests {
         }
         assert!(!std::fs::read_to_string(&md).unwrap().contains("[1"));
         std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!t.has_leftover());
+    }
+
+    /// An upload left behind by a failed run is removed the next time we connect.
+    /// `cargo test real_leftover_sweep -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn real_leftover_sweep() {
+        let t = Transcriber::connect().await.unwrap();
+        let note = std::env::temp_dir().canonicalize().unwrap().join(format!("omni-sync-leftover-{}.txt", std::process::id()));
+        std::fs::write(&note, "남겨진 업로드").unwrap();
+        let nb = t.notebook.as_str();
+        run(&t.cli, &["source", "add", note.to_str().unwrap(), "--type", "file", "-n", nb, "--json"], SHORT).await.unwrap();
+        std::fs::remove_file(&note).unwrap();
+        let count = |json: String| serde_json::from_str::<Value>(&json).unwrap()["sources"].as_array().unwrap().len();
+        assert_eq!(count(run(&t.cli, &["source", "list", "-n", nb, "--json"], SHORT).await.unwrap()), 1);
+        Transcriber::connect().await.unwrap();
+        assert_eq!(count(run(&t.cli, &["source", "list", "-n", nb, "--json"], SHORT).await.unwrap()), 0);
     }
 }

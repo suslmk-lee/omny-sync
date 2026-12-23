@@ -140,9 +140,10 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
             Ok(()) => {
                 sum.downloaded += 1;
                 emit(Event::Info(format!("다운로드 완료: {}", rel.display())));
-                if rule.transcribe && is_audio(&dest) {
-                    // A re-downloaded recording makes its transcript, summary and AI title stale.
-                    discard(db, &dest, true).await;
+                if is_audio(&dest) {
+                    // A re-downloaded recording makes its transcript, summary and AI title stale,
+                    // whether or not transcription is switched on right now.
+                    discard(db, &dest).await;
                 }
                 jobs.extend(job_for(&dest, rule, db));
             }
@@ -159,11 +160,9 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
     Ok(sum)
 }
 
-/// Throw away generated results so the next job recreates them. The user's own title stays.
-pub async fn discard(db: &Db, audio: &Path, transcript_too: bool) {
-    if transcript_too {
-        let _ = tokio::fs::remove_file(transcript_path(audio)).await;
-    }
+/// Throw away results generated from an older version of `audio`. The user's own title stays.
+async fn discard(db: &Db, audio: &Path) {
+    let _ = tokio::fs::remove_file(transcript_path(audio)).await;
     let _ = tokio::fs::remove_file(summary_path(audio)).await;
     let _ = db.set_title_ai(audio, None);
     let _ = db.set_error(audio, None);
@@ -225,6 +224,9 @@ pub async fn run_jobs(db: &Db, rule: &SyncRule, jobs: &[Job], emit: &(dyn Fn(Eve
             }
         }
         emit(Event::Working(None));
+    }
+    if t.has_leftover() {
+        emit(Event::Error("NotebookLM에 올린 파일 일부를 지우지 못했습니다. 다음 처리 때 다시 지웁니다.".into()));
     }
 }
 
