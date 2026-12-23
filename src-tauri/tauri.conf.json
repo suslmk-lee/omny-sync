@@ -13,7 +13,9 @@
       {
         "title": "OmniSync",
         "width": 900,
-        "height": 760
+        "height": 820,
+        "minWidth": 760,
+        "minHeight": 760
       }
     ],
     "security": {
