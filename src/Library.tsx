@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { Confirm, small } from "./bits";
 import type { Destination } from "./Export";
+import type { Rule } from "./types";
 import { btn, btnGhost, card, input } from "./ui";
 
 type Item = {
@@ -68,7 +69,8 @@ function Status({ status }: { status: Item["status"] }) {
  * Everything the rules have brought in, with titles, transcripts and summaries.
  * `stamp` changes whenever the list should be re-read.
  */
-export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: number; syncing: boolean; hasRules: boolean; onSetup: () => void }) {
+export default function Library({ stamp, syncing, rules: allRules, onSetup }: { stamp: number; syncing: boolean; rules: Rule[]; onSetup: () => void }) {
+  const hasRules = allRules.length > 0;
   const [files, setFiles] = useState<Item[] | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -81,6 +83,20 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
   const [draft, setDraft] = useState<string | null>(null); // title being edited
   const [local, setLocal] = useState(0); // re-read after an edit made here
   const [destinations, setDestinations] = useState<Destination[]>([]);
+  // Recordings whose transcript or summary contains the search words, with the words around them.
+  const [hits, setHits] = useState<Map<string, { found_in: string; snippet: string }>>(new Map());
+
+  useEffect(() => {
+    if (query.trim().length < 2) return setHits(new Map());
+    let stale = false;
+    const timer = setTimeout(() => {
+      invoke<{ rule_id: number; path: string; found_in: string; snippet: string }[]>("search_library", { query }).then(
+        (found) => !stale && setHits(new Map(found.map((h) => [`${h.rule_id}:${h.path}`, h]))),
+        () => {},
+      );
+    }, 250);
+    return () => (clearTimeout(timer), void (stale = true));
+  }, [query, stamp]);
   const list = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
@@ -115,7 +131,11 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
 
   const q = query.trim().toLowerCase();
   const shown =
-    files?.filter((f) => (!ruleFilter || f.rule_id === ruleFilter) && (!q || f.path.toLowerCase().includes(q) || f.title?.toLowerCase().includes(q))) ?? [];
+    files?.filter((f) => (!ruleFilter || f.rule_id === ruleFilter) && (!q || f.path.toLowerCase().includes(q) || f.title?.toLowerCase().includes(q) || hits.has(keyOf(f)))) ?? [];
+  const audioSrc = (f: Item) => {
+    const root = allRules.find((r) => r.id === f.rule_id)?.local_path;
+    return root ? convertFileSrc(`${root.replace(/\/$/, "")}/${f.path}`) : "";
+  };
 
   const pick = (f: Item) => {
     setSelected(keyOf(f));
@@ -162,7 +182,7 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
     <div className="grid min-h-0 flex-1 grid-cols-[19rem_1fr] gap-3">
       <section className={card + " flex min-h-0 flex-col !p-0"}>
         <div className="space-y-2 border-b border-slate-200 p-2">
-          <input className={input} type="search" placeholder="제목 · 파일 이름 검색" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input className={input} type="search" placeholder="제목 · 파일 이름 · 내용 검색" value={query} onChange={(e) => setQuery(e.target.value)} />
           {rules.length > 1 && (
             <select className={input + " select"} aria-label="규칙으로 거르기" value={ruleFilter} onChange={(e) => setRuleFilter(+e.target.value)}>
               <option value={0}>모든 규칙</option>
@@ -185,6 +205,11 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
                   <Status status={f.status} />
                 </span>
                 {f.title && <span className="mt-0.5 block truncate text-xs text-slate-500" title={f.path}>{f.name}</span>}
+                {hits.has(keyOf(f)) && (
+                  <span className="mt-1 line-clamp-2 block rounded bg-amber-50 px-1.5 py-1 text-xs text-slate-600">
+                    <span className="font-medium text-amber-800">{hits.get(keyOf(f))!.found_in === "summary" ? "요약" : "전사"}</span> {hits.get(keyOf(f))!.snippet}
+                  </span>
+                )}
                 <span className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
                   <span className="min-w-0 flex-1 truncate">
                     {when(f.modified)} · {size(f.size)}
@@ -252,6 +277,8 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
                 </div>
               )}
             </div>
+
+            {file.audio && audioSrc(file) && <audio key={keyOf(file)} className="mb-3 h-9 w-full" controls preload="none" src={audioSrc(file)} />}
 
             {notice && <p role="alert" className="mb-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{notice}</p>}
             {file.status === "processing" && (

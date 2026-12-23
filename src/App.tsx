@@ -131,7 +131,7 @@ export default function App() {
             </div>
           )}
           {page === "library" && fileCount === 0 && <Welcome overview={overview} hasFiles={false} canSync={runnable && !syncing} onGo={go} onSync={() => sync()} />}
-          {page === "library" && fileCount !== 0 && <Library stamp={stamp} syncing={syncing} hasRules={overview.rules.length > 0} onSetup={() => go("sources")} />}
+          {page === "library" && fileCount !== 0 && <Library stamp={stamp} syncing={syncing} rules={overview.rules} onSetup={() => go("sources")} />}
           {page === "sources" && <Sources overview={overview} syncing={syncing} refresh={refresh} onSync={sync} />}
           {page === "processing" && <Processing />}
           {page === "export" && <Export rules={overview.rules} />}

@@ -19,11 +19,20 @@ Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 
 | 메뉴 | 내용 |
 | --- | --- |
-| 보관함 | 모든 규칙이 받은 파일. 제목 · 전사 · 요약 보기, 제목 수정, 다시 만들기 |
+| 보관함 | 모든 규칙이 받은 파일. 제목 · 파일명 · 내용 검색, 녹음 재생, 전사 · 요약 보기, 제목 수정, 다시 만들기 |
 | 소스 | 저장소 계정(연결 · 해제)과 동기화 규칙(여러 개, 규칙별 켜기 · 끄기 · 즉시 동기화) |
 | 처리 | 전사 엔진 상태 확인, 요약 지시문 |
 | 내보내기 | Slack · 메일 전송 대상, 승인 대기, 전송 기록, 로컬 API |
 | 설정 | 버전과 업데이트 확인 |
+
+## 지원하는 소스
+
+| 소스 | 연결 | 가져올 곳 지정 |
+| --- | --- | --- |
+| Google Drive | OAuth 로그인 (아래) | 폴더 ID · URL 입력 또는 `찾아보기`로 폴더 선택 |
+| 이 Mac의 폴더 | 없음 | 폴더 선택. Dropbox · OneDrive · iCloud Drive가 Mac에 동기화해 둔 폴더, 외장 · 네트워크 드라이브 |
+
+Dropbox · OneDrive · S3를 API로 직접 연결하는 것은 아직 없다 (`소스`에 "준비 중"으로 표시).
 
 ## 저장소 계정 연결 (Google Drive)
 
@@ -39,7 +48,8 @@ Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 | 경로 | 역할 |
 | --- | --- |
 | `src-tauri/src/connectors/mod.rs` | `StorageConnector` trait, `providers()` · `create()` (새 저장소 등록 지점) |
-| `src-tauri/src/connectors/gdrive.rs` | Google Drive :: OAuth2(루프백 + PKCE), 목록, 변경 확인, 다운로드/Export |
+| `src-tauri/src/connectors/gdrive.rs` | Google Drive :: OAuth2(루프백 + PKCE), 목록, 폴더 찾아보기, 변경 확인, 다운로드/Export |
+| `src-tauri/src/connectors/local.rs` | 이 Mac의 폴더 :: 목록, 복사 |
 | `src-tauri/src/core/sync.rs` | 커넥터 무관 동기화 엔진 :: 경로 계획, 중복 방지, 전사 · 요약 작업 |
 | `src-tauri/src/core/transcribe.rs` | NotebookLM CLI로 전사 · 제목 · 요약, 엔진 상태 확인 |
 | `src-tauri/src/db.rs` | SQLite :: `accounts`, `sync_rules`, `items`, `recordings`, `destinations`, `deliveries`, `activity`, `settings` (`PRAGMA user_version`으로 구조 변경 관리) |
@@ -116,6 +126,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:47615/v1/recordings
 | `GET /v1/health` | 동작 확인, 앱 버전 |
 
 - 인증 :: 모든 요청에 `Authorization: Bearer <토큰>`. 토큰은 OS 키체인에 보관하고 `내보내기` 메뉴에서 복사 · 재발급
+- 이 Mac의 폴더에서 가져온 녹음은 `id`가 파일 경로라 주소에 넣을 수 없으므로 `item_id`로 조회한다
 - `id` :: 저장소의 파일 ID. 앱이 내려받은 음성만 나오며, 모든 규칙의 녹음이 함께 나온다
 - `item_id` · `source` :: 앱 내부 ID와 받은 규칙. 같은 파일을 여러 규칙이 받으면 `id`가 겹치므로 `item_id`로 조회한다 (`/v1/recordings/{item_id}`)
 - 오류 :: `{"error": {"code", "message"}}` 형식. 401 `unauthorized`, 403 `forbidden_host`, 404 `not_found` · `not_ready`, 400 `invalid_since`

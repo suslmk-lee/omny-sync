@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Alert, Confirm, Dot, Field, small } from "./bits";
@@ -50,9 +50,53 @@ function Connect({ account, provider, onDone }: { account: Account; provider: Pr
   );
 }
 
+type Folder = { id: string; name: string };
+
+/** Step through the account's folders and pick one, instead of pasting an ID. */
+function FolderBrowser({ accountId, onPick }: { accountId: number; onPick: (folder: Folder) => void }) {
+  const [trail, setTrail] = useState<Folder[]>([]); // from the top level down to where we are
+  const [folders, setFolders] = useState<Folder[] | null>(null);
+  const [error, setError] = useState("");
+  const here = trail[trail.length - 1];
+
+  useEffect(() => {
+    let stale = false;
+    setFolders(null);
+    invoke<Folder[]>("list_remote_folders", { accountId, parent: here?.id ?? null }).then(
+      (f) => !stale && (setFolders(f), setError("")),
+      (e) => !stale && (setFolders([]), setError(String(e))),
+    );
+    return () => void (stale = true);
+  }, [accountId, here?.id]);
+
+  return (
+    <div className="col-span-2 rounded-md border border-slate-200 bg-slate-50 p-3">
+      <div className="mb-2 flex items-center gap-2 text-xs">
+        <button type="button" className={small} disabled={!trail.length} onClick={() => setTrail(trail.slice(0, -1))}>상위로</button>
+        <span className="min-w-0 flex-1 truncate text-slate-600">최상위{trail.map((f) => ` / ${f.name}`).join("")}</span>
+        {here && <button type="button" className={btn + " !h-7 !px-2.5 !text-xs"} onClick={() => onPick(here)}>'{here.name}' 선택</button>}
+      </div>
+      <Alert>{error}</Alert>
+      <ul className="max-h-44 overflow-y-auto rounded border border-slate-200 bg-white">
+        {!folders && <li className="px-3 py-2 text-sm text-slate-500">불러오는 중…</li>}
+        {folders?.length === 0 && !error && <li className="px-3 py-2 text-sm text-slate-500">하위 폴더가 없습니다.</li>}
+        {folders?.map((f) => (
+          <li key={f.id}>
+            <button type="button" className="block w-full truncate border-b border-slate-100 px-3 py-1.5 text-left text-sm hover:bg-slate-50" onClick={() => setTrail([...trail, f])}>
+              {f.name}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function RuleEditor({ initial, overview, onClose }: { initial: Rule; overview: Overview; onClose: (saved: boolean) => void }) {
   const [rule, setRule] = useState(initial);
   const [error, setError] = useState("");
+  const [browsing, setBrowsing] = useState(false);
+  const [picked, setPicked] = useState(""); // name of the folder chosen in the browser
   const account = overview.accounts.find((a) => a.id === rule.account_id);
   const provider = overview.providers.find((p) => p.id === account?.provider);
   const filter = (patch: Partial<Rule["filter"]>) => setRule({ ...rule, filter: { ...rule.filter, ...patch } });
@@ -60,6 +104,10 @@ function RuleEditor({ initial, overview, onClose }: { initial: Rule; overview: O
   const pickFolder = async () => {
     const dir = await open({ directory: true });
     if (dir) setRule({ ...rule, local_path: dir });
+  };
+  const pickSource = async () => {
+    const dir = await open({ directory: true });
+    if (dir) setRule({ ...rule, folder_id: dir });
   };
   const save = (e: React.FormEvent) => {
     e.preventDefault();
@@ -77,14 +125,20 @@ function RuleEditor({ initial, overview, onClose }: { initial: Rule; overview: O
             <input className={input} value={rule.name} placeholder="예: 회의 녹음" onChange={(e) => setRule({ ...rule, name: e.target.value })} />
           </Field>
           <Field label="저장소 계정">
-            <select className={input + " select"} value={rule.account_id} onChange={(e) => setRule({ ...rule, account_id: +e.target.value })}>
+            <select className={input + " select"} value={rule.account_id} onChange={(e) => (setRule({ ...rule, account_id: +e.target.value, folder_id: "" }), setBrowsing(false), setPicked(""))}>
               {overview.accounts.map((a) => (
-                <option key={a.id} value={a.id}>{a.label}{a.identity ? ` · ${a.identity}` : ""}</option>
+                <option key={a.id} value={a.id}>{overview.providers.find((p) => p.id === a.provider)?.name ?? a.label}{a.identity ? ` · ${a.identity}` : ""}</option>
               ))}
             </select>
           </Field>
-          <Field label={provider?.location_label ?? "원격 폴더"}>
-            <input className={input} value={rule.folder_id} placeholder={provider?.location_hint} onChange={(e) => setRule({ ...rule, folder_id: e.target.value })} />
+          <Field label={(provider?.location_label ?? "원격 폴더") + (picked ? ` :: ${picked}` : "")}>
+            <div className="flex gap-2">
+              <input className={input} value={rule.folder_id} placeholder={provider?.location_hint} onChange={(e) => (setRule({ ...rule, folder_id: e.target.value }), setPicked(""))} />
+              {provider?.picker === "local" && <button type="button" className={btnGhost} onClick={pickSource}>선택</button>}
+              {provider?.picker === "remote" && (
+                <button type="button" className={btnGhost} disabled={!account?.connected} onClick={() => setBrowsing(!browsing)}>{browsing ? "닫기" : "찾아보기"}</button>
+              )}
+            </div>
           </Field>
           <Field label="로컬 저장 경로">
             <div className="flex gap-2">
@@ -92,6 +146,7 @@ function RuleEditor({ initial, overview, onClose }: { initial: Rule; overview: O
               <button type="button" className={btnGhost} onClick={pickFolder}>선택</button>
             </div>
           </Field>
+          {browsing && account && <FolderBrowser accountId={account.id} onPick={(f) => (setRule({ ...rule, folder_id: f.id }), setPicked(f.name), setBrowsing(false))} />}
         </div>
       </fieldset>
 
@@ -181,7 +236,8 @@ export default function Sources({ overview, syncing, refresh, onSync }: { overvi
     try {
       const id = await invoke<number>("add_account", { provider: p.id });
       setAdding(false);
-      setConnecting(id);
+      // Providers with nothing to enter (a local folder) are ready as soon as they are added.
+      setConnecting(p.fields.length ? id : null);
       setError("");
     } catch (e) {
       setError(String(e));
@@ -236,10 +292,10 @@ export default function Sources({ overview, syncing, refresh, onSync }: { overvi
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium">{p?.name ?? a.label}</p>
                     <p className="truncate text-xs text-slate-500">
-                      {a.connected ? a.identity ?? "연결됨" : "연결되지 않음"} · 규칙 {a.rules}개
+                      {!p?.fields.length ? "로그인 없이 사용" : a.connected ? a.identity ?? "연결됨" : "연결되지 않음"} · 규칙 {a.rules}개
                     </p>
                   </div>
-                  {a.connected ? (
+                  {!p?.fields.length ? null : a.connected ? (
                     <Confirm label="연결 해제" armedLabel="한 번 더 누르면 해제" disabled={syncing} onConfirm={() => call("disconnect_account", { id: a.id })} />
                   ) : (
                     <button className={small} onClick={() => setConnecting(connecting === a.id ? null : a.id)}>{connecting === a.id ? "닫기" : "연결"}</button>

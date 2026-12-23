@@ -21,6 +21,7 @@ export type Provider = {
   setup_hint: string;
   location_label: string;
   location_hint: string;
+  picker: "remote" | "local" | "none";
 };
 export type Account = { id: number; provider: string; label: string; connected: boolean; identity: string | null; configured: boolean; rules: number };
 export type Overview = { syncing: boolean; engine_problem: string | null; providers: Provider[]; accounts: Account[]; rules: Rule[] };
