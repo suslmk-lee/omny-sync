@@ -262,6 +262,50 @@ mod tests {
         assert_eq!(flat, ["a.mp3", "A (b).mp3", ".._evil", "a (d).mp3"].map(PathBuf::from));
     }
 
+    /// The whole engine against a real connector (a local folder): first run copies, second
+    /// run skips, a changed file comes again, and a locally deleted one obeys the rule.
+    #[tokio::test]
+    async fn syncs_a_local_folder_end_to_end() {
+        use crate::connectors::local::LocalFolder;
+        let base = std::env::temp_dir().join(format!("omni-sync-engine-{}", std::process::id()));
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(src.join("회의")).unwrap();
+        std::fs::write(src.join("a.m4a"), "one").unwrap();
+        std::fs::write(src.join("회의/b.m4a"), "two").unwrap();
+        std::fs::write(src.join("skip.pdf"), "x").unwrap();
+        let db = Db::open(&base.join("test.db")).unwrap();
+        let mut rule = SyncRule { folder_id: src.to_string_lossy().into_owned(), local_path: dst.to_string_lossy().into_owned(), ..Default::default() };
+        rule.filter.extensions = vec!["m4a".into()];
+        rule.id = db.save_rule(&rule).unwrap();
+        let run = |rule: SyncRule| {
+            let db = &db;
+            async move { super::run(db, &LocalFolder, &rule, "", &|_| {}).await.unwrap() }
+        };
+
+        let first = run(rule.clone()).await;
+        assert_eq!((first.downloaded, first.skipped, first.failed), (2, 0, 0));
+        assert_eq!(std::fs::read_to_string(dst.join("회의/b.m4a")).unwrap(), "two");
+        assert!(!dst.join("skip.pdf").exists());
+        assert!(db.item_for(&dst.join("a.m4a")).unwrap().is_some());
+
+        let second = run(rule.clone()).await;
+        assert_eq!((second.downloaded, second.skipped), (0, 2));
+
+        // Deleted locally: comes back by default, stays away when the rule says so.
+        std::fs::remove_file(dst.join("a.m4a")).unwrap();
+        assert_eq!(run(SyncRule { keep_deleted: true, ..rule.clone() }).await.downloaded, 0);
+        assert!(!dst.join("a.m4a").exists());
+        assert_eq!(run(rule.clone()).await.downloaded, 1);
+        assert!(dst.join("a.m4a").exists());
+
+        // A source file that changed is fetched again (modification time moves on).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(src.join("회의/b.m4a"), "two, edited").unwrap();
+        assert_eq!(run(rule.clone()).await.downloaded, 1);
+        assert_eq!(std::fs::read_to_string(dst.join("회의/b.m4a")).unwrap(), "two, edited");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn idempotency() {
         let dir = std::env::temp_dir().join(format!("omni-sync-test-{}", std::process::id()));

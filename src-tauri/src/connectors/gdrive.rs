@@ -16,7 +16,7 @@ use tokio::{
     sync::Mutex,
 };
 
-use super::{AccountInfo, StorageConnector};
+use super::{AccountInfo, Folder, StorageConnector};
 use crate::models::{ExportFormat, FileFilter, FileMetadata};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -392,6 +392,33 @@ impl StorageConnector for GDrive {
         let mut watches = self.watch.lock().await;
         watches.retain(|w| w.root != root);
         watches.push(Watch { root, folders, page_token });
+        Ok(out)
+    }
+
+    async fn list_folders(&self, parent: Option<&str>) -> Result<Vec<Folder>> {
+        let parent = parent.map(parse_folder_id).filter(|p| !p.is_empty()).unwrap_or("root");
+        let q = format!("'{}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false", parent.replace('\\', "\\\\").replace('\'', "\\'"));
+        let mut out = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let mut req = self.http.get(format!("{API}/files")).bearer_auth(self.access_token().await?).query(&[
+                ("q", q.as_str()),
+                ("fields", "nextPageToken,files(id,name,mimeType)"),
+                ("orderBy", "name"),
+                ("pageSize", "1000"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ]);
+            if let Some(p) = &page {
+                req = req.query(&[("pageToken", p)]);
+            }
+            let list: FileList = check(req.send().await?).await?.json().await?;
+            out.extend(list.files.into_iter().map(|f| Folder { id: f.id, name: f.name }));
+            page = list.next_page_token;
+            if page.is_none() {
+                break;
+            }
+        }
         Ok(out)
     }
 

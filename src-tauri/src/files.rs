@@ -171,6 +171,54 @@ pub fn library(db: &Db, rules: &[SyncRule], working: Option<&Path>) -> Vec<Item>
     items
 }
 
+/// Where a search found its words.
+#[derive(Serialize)]
+pub struct Hit {
+    pub rule_id: i64,
+    pub path: String,
+    /// "transcript" or "summary".
+    pub found_in: &'static str,
+    /// The words around the first match.
+    pub snippet: String,
+}
+
+/// The text around byte offset `at`, trimmed to whole characters.
+fn snippet(text: &str, at: usize, len: usize) -> String {
+    let start = text[..at].char_indices().rev().nth(24).map_or(0, |(i, _)| i);
+    let end = text[at + len..].char_indices().nth(40).map_or(text.len(), |(i, _)| at + len + i);
+    let body = text[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}{body}{}", if start > 0 { "…" } else { "" }, if end < text.len() { "…" } else { "" })
+}
+
+/// Recordings whose summary or transcript contains `query` (case-insensitive).
+// Reads every transcript on each search: fine for thousands of recordings; an SQLite FTS
+// index is the next step if a library ever outgrows that.
+pub fn search(rules: &[SyncRule], query: &str) -> Vec<Hit> {
+    let needle = query.trim().to_lowercase();
+    if needle.chars().count() < 2 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for rule in rules.iter().filter(|r| !r.local_path.trim().is_empty()) {
+        let root = Path::new(rule.local_path.trim());
+        for file in list(root).into_iter().filter(|f| f.audio) {
+            let audio = root.join(&file.path);
+            let found = [("summary", summary_path(&audio)), ("transcript", transcript_path(&audio))].into_iter().find_map(|(found_in, path)| {
+                let text = std::fs::read_to_string(path).ok()?;
+                // Lowercasing can change byte lengths, so match on the lowered text and cut
+                // the snippet from it too.
+                let lowered = text.to_lowercase();
+                let at = lowered.find(&needle)?;
+                Some((found_in, snippet(&lowered, at, needle.len())))
+            });
+            if let Some((found_in, snippet)) = found {
+                hits.push(Hit { rule_id: rule.id, path: file.path, found_in, snippet });
+            }
+        }
+    }
+    hits
+}
+
 /// Turn a path the UI sent into a real one, refusing anything that escapes `root`.
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     let root = root.canonicalize().context("동기화 폴더를 찾을 수 없습니다")?;
@@ -223,6 +271,35 @@ mod tests {
         assert!(read_text(&root, "../secret.txt", "self").is_err());
         assert!(resolve(&root, "/etc/hosts").is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn search_finds_words_inside_summaries_and_transcripts() {
+        let root = std::env::temp_dir().join(format!("omni-sync-search-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, body) in [
+            ("a.m4a", "x"),
+            ("a.m4a.txt", "안녕하세요 모두 모이셨으니 시작하겠습니다. 오늘 회의에서는 다음 주 금요일 배포 일정을 확정했습니다. 테스트는 수요일까지 마치고 목요일에는 문서를 정리한 뒤 최종 점검을 진행합니다."),
+            ("a.m4a.summary.md", "**한 줄 요약**\n출시 일정을 정한 Weekly 회의"),
+            ("b.m4a", "x"),
+            ("b.m4a.txt", "점심 메뉴 이야기"),
+            ("notes.txt", "배포 메모"), // not a recording
+        ] {
+            std::fs::write(root.join(name), body).unwrap();
+        }
+        let rules = [SyncRule { id: 7, local_path: root.to_string_lossy().into_owned(), ..Default::default() }];
+
+        let hits = search(&rules, "배포");
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].rule_id, hits[0].path.as_str(), hits[0].found_in), (7, "a.m4a", "transcript"));
+        let snippet = &hits[0].snippet;
+        assert!(snippet.contains("금요일 배포 일정") && snippet.starts_with('…') && snippet.ends_with('…'), "{snippet}");
+        assert!(snippet.chars().count() < 80, "{snippet}");
+        assert_eq!(search(&rules, "안녕하세요")[0].snippet.chars().next(), Some('안')); // at the very start: no leading ellipsis
+        assert_eq!(search(&rules, "weekly")[0].found_in, "summary"); // case-insensitive, summary first
+        assert!(search(&rules, "없는말").is_empty());
+        assert!(search(&rules, "회").is_empty()); // too short to be useful
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

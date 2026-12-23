@@ -1,4 +1,5 @@
 pub mod gdrive;
+pub mod local;
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
@@ -36,6 +37,10 @@ pub trait StorageConnector: Send + Sync {
     async fn has_changes(&self, _folder_id: &str) -> Result<bool> {
         Ok(true)
     }
+    /// Folders directly inside `parent` (`None` = the top level), for the folder picker.
+    async fn list_folders(&self, _parent: Option<&str>) -> Result<Vec<Folder>> {
+        anyhow::bail!("이 저장소는 폴더 찾아보기를 지원하지 않습니다")
+    }
     /// Write the file's content to `dest_path`. Takes the full metadata (not just the id)
     /// because cloud-only documents need their export type.
     async fn download_file(&self, file: &FileMetadata, dest_path: &Path) -> Result<()>;
@@ -62,11 +67,21 @@ pub struct Provider {
     /// How this provider calls the place a rule reads from, and what to type there.
     pub location_label: &'static str,
     pub location_hint: &'static str,
+    /// How the user can pick that place instead of typing it: "remote" (browse with
+    /// `list_folders`), "local" (the system folder dialog), or "none".
+    pub picker: &'static str,
+}
+
+/// A folder the user can step into while choosing where a rule reads from.
+#[derive(Serialize)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
 }
 
 /// The one place a new storage backend is registered: describe it here and build it in `create`.
 pub fn providers() -> Vec<Provider> {
-    let planned = |id, name| Provider { id, name, available: false, fields: &[], setup_hint: "", location_label: "", location_hint: "" };
+    let planned = |id, name| Provider { id, name, available: false, fields: &[], setup_hint: "", location_label: "", location_hint: "", picker: "none" };
     vec![
         Provider {
             id: "gdrive",
@@ -79,6 +94,17 @@ pub fn providers() -> Vec<Provider> {
             setup_hint: "Google Cloud Console에서 Drive API를 켜고, OAuth 클라이언트(유형: 데스크톱 앱)를 만들어 ID와 Secret을 입력하세요. 이미 연결한 Google 계정이 있으면 비워 두어도 됩니다.",
             location_label: "Drive 폴더 ID 또는 URL",
             location_hint: "https://drive.google.com/drive/folders/…",
+            picker: "remote",
+        },
+        Provider {
+            id: "local",
+            name: "이 Mac의 폴더",
+            available: true,
+            fields: &[],
+            setup_hint: "Dropbox · OneDrive · iCloud Drive가 이 Mac에 동기화해 둔 폴더나 외장 · 네트워크 드라이브에서 가져옵니다. 로그인이 필요 없습니다.",
+            location_label: "가져올 폴더",
+            location_hint: "/Users/…",
+            picker: "local",
         },
         planned("dropbox", "Dropbox"),
         planned("onedrive", "OneDrive"),
@@ -91,6 +117,7 @@ pub fn providers() -> Vec<Provider> {
 pub fn create(provider: &str, account_id: i64) -> Option<Arc<dyn StorageConnector>> {
     match provider {
         "gdrive" => Some(Arc::new(gdrive::GDrive::new(account_id))),
+        "local" => Some(Arc::new(local::LocalFolder)),
         _ => None,
     }
 }

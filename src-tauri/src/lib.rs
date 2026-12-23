@@ -188,8 +188,22 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     !a.as_os_str().is_empty() && !b.as_os_str().is_empty() && (a.starts_with(b) || b.starts_with(a))
 }
 
+/// Let the window play recordings from a rule's folder. The asset protocol serves nothing
+/// outside the folders allowed here.
+fn allow_playback(app: &AppHandle, folder: &Path) {
+    if folder.is_absolute() {
+        let _ = app.asset_protocol_scope().allow_directory(folder, true);
+    }
+}
+
+/// Folders inside `parent` at the account's storage, for picking where a rule reads from.
 #[tauri::command]
-fn save_rule(state: State<AppState>, rule: SyncRule) -> Result<SyncRule, String> {
+async fn list_remote_folders(state: State<'_, AppState>, account_id: i64, parent: Option<String>) -> Result<Vec<connectors::Folder>, String> {
+    connector(&state, account_id).map_err(err)?.list_folders(parent.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+fn save_rule(app: AppHandle, state: State<AppState>, rule: SyncRule) -> Result<SyncRule, String> {
     let rule = SyncRule { name: rule.name.trim().into(), folder_id: rule.folder_id.trim().into(), local_path: rule.local_path.trim().into(), ..rule };
     state.db.account(rule.account_id).map_err(|_| "저장소 계정을 선택해 주세요".to_string())?;
     if rule.folder_id.is_empty() {
@@ -199,11 +213,17 @@ fn save_rule(state: State<AppState>, rule: SyncRule) -> Result<SyncRule, String>
     if !local.is_absolute() {
         return Err("로컬 저장 경로를 선택해 주세요".into());
     }
+    // Copying a folder into itself would never end.
+    let account = state.db.account(rule.account_id).map_err(err)?;
+    if account.provider == "local" && overlaps(local, Path::new(&rule.folder_id)) {
+        return Err("가져올 폴더와 로컬 저장 경로가 같거나 서로 안에 있습니다. 서로 다른 폴더를 지정해 주세요.".into());
+    }
     let others = state.db.rules().map_err(err)?;
     if let Some(other) = others.iter().find(|o| o.id != rule.id && overlaps(local, Path::new(o.local_path.trim()))) {
         return Err(format!("로컬 저장 경로가 규칙 '{}'의 폴더와 겹칩니다. 서로 다른 폴더를 지정해 주세요.", other.display_name()));
     }
     let id = state.db.save_rule(&rule).map_err(err)?;
+    allow_playback(&app, local);
     Ok(SyncRule { id, ..rule })
 }
 
@@ -355,6 +375,13 @@ async fn list_local_files(state: State<'_, AppState>) -> Result<Vec<files::Item>
     let rules = state.db.rules().map_err(err)?;
     let (db, working) = (state.db.clone(), state.working.lock().unwrap().clone());
     tauri::async_runtime::spawn_blocking(move || files::library(&db, &rules, working.as_deref())).await.map_err(err)
+}
+
+/// Recordings whose summary or transcript contains the words.
+#[tauri::command]
+async fn search_library(state: State<'_, AppState>, query: String) -> Result<Vec<files::Hit>, String> {
+    let rules = state.db.rules().map_err(err)?;
+    tauri::async_runtime::spawn_blocking(move || files::search(&rules, &query)).await.map_err(err)
 }
 
 /// The rule a library entry belongs to, and its folder.
@@ -1102,6 +1129,7 @@ pub fn run() {
 
             for rule in app.state::<AppState>().db.rules().unwrap_or_default() {
                 migrate(app.handle(), &rule);
+                allow_playback(app.handle(), Path::new(rule.local_path.trim()));
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1129,6 +1157,8 @@ pub fn run() {
             delete_rule,
             sync_now,
             list_local_files,
+            list_remote_folders,
+            search_library,
             read_local_text,
             reveal_local_file,
             set_title,
