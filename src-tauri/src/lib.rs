@@ -1,6 +1,7 @@
 mod connectors;
 mod core;
 mod db;
+mod files;
 mod models;
 
 use std::{
@@ -27,6 +28,18 @@ struct AppState {
     db: db::Db,
     connectors: HashMap<&'static str, Arc<dyn StorageConnector>>,
     syncing: AtomicBool,
+    /// The newer release found by the last check, kept so "install" needs no second lookup.
+    update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
+    /// Tray menu entry whose label follows the update state.
+    update_item: MenuItem<tauri::Wry>,
+}
+
+#[derive(Clone, Serialize)]
+struct UpdateInfo {
+    version: String,
+    current_version: String,
+    notes: Option<String>,
+    date: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -121,22 +134,92 @@ async fn run_sync(app: &AppHandle) -> Result<Summary, String> {
     state.syncing.store(false, Ordering::SeqCst);
     let _ = app.emit("sync-state", false);
     match &res {
-        Ok(s) => log(app, if s.failed > 0 { "error" } else { "info" }, format!("동기화 완료 :: 다운로드 {} · 건너뜀 {} · 전사 {} · 실패 {}", s.downloaded, s.skipped, s.transcribed, s.failed)),
+        Ok(s) => log(app, if s.failed > 0 { "error" } else { "info" }, format!("동기화 완료 :: 다운로드 {} · 건너뜀 {} · 전사 {} · 요약 {} · 실패 {}", s.downloaded, s.skipped, s.transcribed, s.summarized, s.failed)),
         Err(e) => log(app, "error", format!("동기화 실패 :: {e}")),
     }
     res
 }
 
-/// Install a newer release if one is published, then restart once no sync is running.
-async fn self_update(app: &AppHandle) -> Result<(), tauri_plugin_updater::Error> {
+/// Ask the release feed whether a newer version exists and remember the answer.
+async fn find_update(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
     use tauri_plugin_updater::UpdaterExt;
-    let Some(update) = app.updater()?.check().await? else { return Ok(()) };
-    log(app, "info", format!("업데이트 설치 중 :: {} → {}", update.current_version, update.version));
-    update.download_and_install(|_, _| {}, || {}).await?;
-    while app.state::<AppState>().syncing.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+    let update = app.updater().map_err(err)?.check().await.map_err(err)?;
+    let info = update.as_ref().map(|u| UpdateInfo {
+        version: u.version.clone(),
+        current_version: u.current_version.clone(),
+        notes: u.body.clone().filter(|n| !n.trim().is_empty()),
+        date: u.date.and_then(|d| d.format(&time::format_description::well_known::Rfc3339).ok()),
+    });
+    let state = app.state::<AppState>();
+    let label = match &info {
+        Some(i) => format!("v{} 업데이트 설치…", i.version),
+        None => "업데이트 확인…".into(),
+    };
+    let _ = state.update_item.set_text(label);
+    *state.update.lock().await = update;
+    Ok(info)
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    find_update(&app).await
+}
+
+/// Download and install the update found by the last check, reporting progress as
+/// `update-progress` events, then restart once no sync is running.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    // Keep it in the state until it is installed, so a failed download can be retried.
+    let update = state.update.lock().await.clone().ok_or("설치할 업데이트가 없습니다. 다시 확인해 주세요.")?;
+    let mut downloaded = 0u64;
+    update
+        .download_and_install(
+            |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = app.emit("update-progress", serde_json::json!({ "phase": "downloading", "downloaded": downloaded, "total": total }));
+            },
+            || {
+                let _ = app.emit("update-progress", serde_json::json!({ "phase": "installing" }));
+            },
+        )
+        .await
+        .map_err(err)?;
+    log(&app, "info", format!("업데이트 설치됨 :: {} → {}", update.current_version, update.version));
+    // The new version is on disk; never cut a running sync short to switch to it.
+    while state.syncing.load(Ordering::SeqCst) {
+        let _ = app.emit("update-progress", serde_json::json!({ "phase": "waiting" }));
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
+    let _ = app.emit("update-progress", serde_json::json!({ "phase": "restarting" }));
+    tokio::time::sleep(Duration::from_millis(800)).await; // let the UI show it
     app.restart()
+}
+
+fn synced_root(state: &AppState) -> Result<std::path::PathBuf, String> {
+    let rule = state.db.get_rule().map_err(err)?;
+    match rule.local_path.trim() {
+        "" => Err("로컬 저장 경로가 설정되지 않았습니다".into()),
+        p => Ok(p.into()),
+    }
+}
+
+#[tauri::command]
+async fn list_local_files(state: State<'_, AppState>) -> Result<Vec<files::LocalFile>, String> {
+    let root = synced_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || files::list(&root)).await.map_err(err)
+}
+
+/// `kind`: "transcript", "summary", or "self" for a plain text file.
+#[tauri::command]
+fn read_local_text(state: State<AppState>, path: String, kind: String) -> Result<String, String> {
+    files::read_text(&synced_root(&state)?, &path, &kind).map_err(err)
+}
+
+#[tauri::command]
+fn reveal_local_file(state: State<AppState>, path: String) -> Result<(), String> {
+    let file = files::resolve(&synced_root(&state)?, &path).map_err(err)?;
+    tauri_plugin_opener::reveal_item_in_dir(file).map_err(err)
 }
 
 fn show_window(app: &AppHandle) {
@@ -157,13 +240,21 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            app.manage(AppState { db: db::Db::open(&dir.join("omni-sync.db"))?, connectors: connectors::registry(), syncing: AtomicBool::new(false) });
+            let update_item = MenuItem::with_id(app, "update", "업데이트 확인…", true, None::<&str>)?;
+            app.manage(AppState {
+                db: db::Db::open(&dir.join("omni-sync.db"))?,
+                connectors: connectors::registry(),
+                syncing: AtomicBool::new(false),
+                update: Default::default(),
+                update_item: update_item.clone(),
+            });
 
             let menu = Menu::with_items(
                 app,
                 &[
                     &MenuItem::with_id(app, "open", "OmniSync 열기", true, None::<&str>)?,
                     &MenuItem::with_id(app, "sync", "지금 동기화", true, None::<&str>)?,
+                    &update_item,
                     &MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?,
                 ],
             )?;
@@ -184,6 +275,11 @@ pub fn run() {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move { run_sync(&app).await });
                     }
+                    "update" => {
+                        // The window owns the update flow (notes, progress, errors).
+                        show_window(app);
+                        let _ = app.emit("update-requested", ());
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -198,10 +294,11 @@ pub fn run() {
                 // "no changes" answer from the connector is enough to skip the run.
                 let mut settled: Option<String> = None;
                 for tick in 0u64.. {
-                    // Update check at startup and every 6 hours; release builds only.
-                    if !cfg!(debug_assertions) && tick % 360 == 0 {
-                        if let Err(e) = self_update(&handle).await {
-                            log(&handle, "error", format!("업데이트 확인 실패 :: {e}"));
+                    // The window checks for updates when it loads; this covers an app left
+                    // running for days. It only announces: installing is the user's call.
+                    if !cfg!(debug_assertions) && tick > 0 && tick % 360 == 0 {
+                        if let Ok(Some(info)) = find_update(&handle).await {
+                            let _ = handle.emit("update-available", info);
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -236,7 +333,18 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![get_status, save_rule, gdrive_connect, gdrive_disconnect, sync_now])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            save_rule,
+            gdrive_connect,
+            gdrive_disconnect,
+            sync_now,
+            check_update,
+            install_update,
+            list_local_files,
+            read_local_text,
+            reveal_local_file
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {

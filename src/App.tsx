@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import Files from "./Files";
+import { useUpdater } from "./Updater";
+import { btn, btnGhost, card as cardBase, input } from "./ui";
 
 type Rule = {
   id: number;
@@ -11,16 +14,15 @@ type Rule = {
   keep_hierarchy: boolean;
   interval_minutes: number;
   transcribe: boolean;
+  summarize: boolean;
+  summary_prompt: string;
   filter: { extensions: string[]; max_size_mb: number; exclude: string[]; recent_days: number; export: "office" | "pdf" | "skip" };
 };
 type Status = { connected: boolean; email: string | null; has_client: boolean; syncing: boolean; rule: Rule };
 type Log = { time: string; level: string; message: string };
 type Progress = { current: number; total: number; name: string };
 
-const input = "h-9 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none";
-const btn = "h-9 rounded bg-blue-600 px-3 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50";
-const btnGhost = "h-9 rounded border border-slate-300 bg-white px-3 text-sm hover:bg-slate-100 disabled:opacity-50";
-const card = "shrink-0 rounded-lg border border-slate-200 bg-white p-4";
+const card = "shrink-0 " + cardBase;
 const toList = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -42,6 +44,9 @@ export default function App() {
   const [logs, setLogs] = useState<Log[]>([]);
   const [error, setError] = useState("");
   const logBox = useRef<HTMLDivElement>(null);
+  const [tab, setTab] = useState<"settings" | "files">("settings");
+  const [stamp, setStamp] = useState(0); // bumped when the synced folder may have changed
+  const updater = useUpdater();
 
   const refresh = () =>
     invoke<Status>("get_status").then((s) => {
@@ -61,13 +66,16 @@ export default function App() {
       listen<Progress>("sync-progress", (e) => setProgress(e.payload)),
       listen<boolean>("sync-state", (e) => {
         setSyncing(e.payload);
-        if (!e.payload) setProgress(null);
+        if (!e.payload) {
+          setProgress(null);
+          setStamp((n) => n + 1);
+        }
       }),
     ];
     return () => subs.forEach((p) => p.then((off) => off()));
   }, []);
 
-  useEffect(() => logBox.current?.scrollTo(0, logBox.current.scrollHeight), [logs]);
+  useEffect(() => logBox.current?.scrollTo(0, logBox.current.scrollHeight), [logs, tab]);
 
   if (!status || !rule) return <p className="p-6 text-sm text-slate-500">{error || "불러오는 중..."}</p>;
 
@@ -85,15 +93,34 @@ export default function App() {
 
   return (
     <main className="flex h-screen flex-col gap-3 overflow-y-auto bg-slate-50 p-4 text-slate-900">
-      <header className="flex shrink-0 items-center justify-between">
+      <header className="flex shrink-0 items-center gap-3">
         <h1 className="text-lg font-semibold">OmniSync</h1>
-        <button className={btn} disabled={syncing || dirty || !status.connected} onClick={() => call("sync_now")}>
+        {updater.chip}
+        <nav role="tablist" className="ml-2 flex gap-1 rounded-md bg-slate-200/70 p-1">
+          {(["settings", "files"] as const).map((t) => (
+            <button
+              key={t}
+              role="tab"
+              aria-selected={tab === t}
+              className={`rounded px-3 py-1 text-sm ${tab === t ? "bg-white font-medium shadow-sm" : "text-slate-600 hover:text-slate-900"}`}
+              onClick={() => (setTab(t), t === "files" && setStamp((n) => n + 1))}
+            >
+              {t === "settings" ? "설정" : "파일"}
+            </button>
+          ))}
+        </nav>
+        {progress && tab === "files" && (
+          <span className="truncate text-xs text-slate-500">{progress.current}/{progress.total} :: {progress.name}</span>
+        )}
+        <button className={btn + " ml-auto"} disabled={syncing || dirty || !status.connected} onClick={() => call("sync_now")}>
           {syncing ? "동기화 중..." : "지금 동기화"}
         </button>
       </header>
 
+      {updater.panel}
       {error && <p role="alert" className="shrink-0 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
+      {tab === "files" ? <Files stamp={stamp} /> : <>
       <section className={card}>
         <h2 className="mb-3 text-sm font-semibold">Google Drive 계정</h2>
         {status.connected ? (
@@ -175,11 +202,26 @@ export default function App() {
               <input type="checkbox" checked={rule.transcribe} onChange={(e) => setRule({ ...rule, transcribe: e.target.checked })} />
               음성 자동 전사 (NotebookLM)
             </label>
+            <label className={"flex items-center gap-2" + (rule.transcribe ? "" : " opacity-50")} title="전사한 음성 옆에 .summary.md 로 저장됩니다.">
+              <input type="checkbox" disabled={!rule.transcribe} checked={rule.transcribe && rule.summarize} onChange={(e) => setRule({ ...rule, summarize: e.target.checked })} />
+              요약 생성
+            </label>
           </div>
           <button className={btn} disabled={!dirty} onClick={() => call("save_rule", { rule })}>
             {dirty ? "규칙 저장" : "저장됨"}
           </button>
         </div>
+        {rule.transcribe && rule.summarize && (
+          <details className="mt-3 text-sm">
+            <summary className="cursor-pointer text-slate-600">요약 지시문</summary>
+            <textarea
+              className={input + " mt-2 !h-20 resize-y"}
+              value={rule.summary_prompt}
+              onChange={(e) => setRule({ ...rule, summary_prompt: e.target.value })}
+            />
+            <p className="mt-1 text-xs text-slate-500">NotebookLM에 그대로 전달됩니다. 비우면 기본 지시문을 씁니다. 이미 만든 요약은 바뀌지 않습니다.</p>
+          </details>
+        )}
       </section>
 
       <section className={card.replace("shrink-0 ", "") + " flex min-h-40 flex-1 flex-col"}>
@@ -201,6 +243,7 @@ export default function App() {
           ))}
         </div>
       </section>
+      </>}
     </main>
   );
 }
