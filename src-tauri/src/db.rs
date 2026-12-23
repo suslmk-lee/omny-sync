@@ -11,6 +11,23 @@ pub struct Download {
     pub local_path: String,
 }
 
+/// App-side metadata for a recording, keyed by the audio file's local path.
+#[derive(Default, Clone)]
+pub struct Recording {
+    /// Title suggested by the AI; kept even after the user overrides it, so it can be restored.
+    pub title_ai: Option<String>,
+    /// Title typed by the user; wins over `title_ai` and is never overwritten by the app.
+    pub title_user: Option<String>,
+    /// Why the last transcription/summary attempt failed, if it did.
+    pub error: Option<String>,
+}
+
+impl Recording {
+    pub fn title(&self) -> Option<&str> {
+        self.title_user.as_deref().or(self.title_ai.as_deref())
+    }
+}
+
 pub struct Db(Mutex<Connection>);
 
 impl Db {
@@ -29,6 +46,16 @@ impl Db {
                  local_path    TEXT NOT NULL,
                  downloaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                  PRIMARY KEY (source_type, file_id)
+             );
+             CREATE TABLE IF NOT EXISTS recordings (
+                 local_path TEXT PRIMARY KEY,
+                 title_ai   TEXT,
+                 title_user TEXT,
+                 error      TEXT
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         Ok(Self(Mutex::new(conn)))
@@ -66,6 +93,57 @@ impl Db {
              ON CONFLICT(source_type, file_id) DO UPDATE SET
                  md5 = ?3, modified_time = ?4, local_path = ?5, downloaded_at = CURRENT_TIMESTAMP",
             params![source_type, file_id, d.md5, d.modified_time, d.local_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn recording(&self, local_path: &Path) -> Result<Recording> {
+        Ok(self.0.lock().unwrap()
+            .query_row(
+                "SELECT title_ai, title_user, error FROM recordings WHERE local_path = ?1",
+                params![local_path.to_string_lossy()],
+                |r| Ok(Recording { title_ai: r.get(0)?, title_user: r.get(1)?, error: r.get(2)? }),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    fn set_recording(&self, column: &'static str, local_path: &Path, value: Option<&str>) -> Result<()> {
+        // `column` only ever comes from the three callers below.
+        self.0.lock().unwrap().execute(
+            &format!("INSERT INTO recordings (local_path, {column}) VALUES (?1, ?2) ON CONFLICT(local_path) DO UPDATE SET {column} = ?2"),
+            params![local_path.to_string_lossy(), value],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_title_ai(&self, local_path: &Path, title: Option<&str>) -> Result<()> {
+        self.set_recording("title_ai", local_path, title)
+    }
+
+    pub fn set_title_user(&self, local_path: &Path, title: Option<&str>) -> Result<()> {
+        self.set_recording("title_user", local_path, title)
+    }
+
+    pub fn set_error(&self, local_path: &Path, error: Option<&str>) -> Result<()> {
+        self.set_recording("error", local_path, error)
+    }
+
+    /// The remote file id a local file was downloaded from; the stable id used by the API.
+    pub fn file_id_for(&self, local_path: &Path) -> Result<Option<String>> {
+        Ok(self.0.lock().unwrap()
+            .query_row("SELECT file_id FROM downloads WHERE local_path = ?1", params![local_path.to_string_lossy()], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.0.lock().unwrap().query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
         )?;
         Ok(())
     }

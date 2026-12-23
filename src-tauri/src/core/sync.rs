@@ -25,18 +25,27 @@ pub struct Summary {
 }
 
 /// NotebookLM work still owed for one recording that is on disk.
-struct Job {
-    audio: PathBuf,
-    transcript: bool,
-    summary: bool,
+pub struct Job {
+    pub audio: PathBuf,
+    pub transcript: bool,
+    pub summary: bool,
+    pub title: bool,
 }
 
-fn job_for(audio: &Path, rule: &SyncRule) -> Option<Job> {
+/// What is missing for `audio` under `rule`: fresh downloads, earlier failures, and files
+/// downloaded before the options were switched on all end up here.
+pub fn job_for(audio: &Path, rule: &SyncRule, db: &Db) -> Option<Job> {
     if !rule.transcribe || !is_audio(audio) {
         return None;
     }
-    let job = Job { audio: audio.to_path_buf(), transcript: !transcript_path(audio).exists(), summary: rule.summarize && !summary_path(audio).exists() };
-    (job.transcript || job.summary).then_some(job)
+    let job = Job {
+        audio: audio.to_path_buf(),
+        transcript: !transcript_path(audio).exists(),
+        summary: rule.summarize && !summary_path(audio).exists(),
+        // A title the user typed makes an AI one unnecessary.
+        title: db.recording(audio).is_ok_and(|r| r.title().is_none()),
+    };
+    (job.transcript || job.summary || job.title).then_some(job)
 }
 
 /// What the engine reports while it runs; the app turns these into UI events.
@@ -44,6 +53,8 @@ pub enum Event<'a> {
     Info(String),
     Error(String),
     Progress { current: usize, total: usize, name: &'a str },
+    /// The recording NotebookLM is working on right now, or `None` once it is done.
+    Working(Option<&'a Path>),
 }
 
 /// Local path (relative to the rule's folder) for each file, sanitized and collision-free.
@@ -106,7 +117,7 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
         let dest = root.join(rel);
         if !needs_download(db.get_download(source_type, &file.id)?.as_ref(), file, &dest) {
             sum.skipped += 1;
-            jobs.extend(job_for(&dest, rule));
+            jobs.extend(job_for(&dest, rule, db));
             continue;
         }
         // Download next to the target and rename, so an interrupted run never leaves a
@@ -130,11 +141,10 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
                 sum.downloaded += 1;
                 emit(Event::Info(format!("다운로드 완료: {}", rel.display())));
                 if rule.transcribe && is_audio(&dest) {
-                    // A re-downloaded recording makes any old transcript and summary stale.
-                    let _ = tokio::fs::remove_file(transcript_path(&dest)).await;
-                    let _ = tokio::fs::remove_file(summary_path(&dest)).await;
+                    // A re-downloaded recording makes its transcript, summary and AI title stale.
+                    discard(db, &dest, true).await;
                 }
-                jobs.extend(job_for(&dest, rule));
+                jobs.extend(job_for(&dest, rule, db));
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -145,46 +155,77 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
     }
 
     // NotebookLM work comes after all downloads, so it never delays getting the files.
-    // Failures count as failed, which makes the scheduler come back for them.
-    if !jobs.is_empty() {
-        emit(Event::Info(format!("전사 · 요약 대상 {}개", jobs.len())));
-        match Transcriber::connect().await {
-            Err(e) => {
-                sum.failed += jobs.len();
-                emit(Event::Error(format!("전사 불가 :: {e:#}")));
+    run_jobs(db, rule, &jobs, emit, &mut sum).await;
+    Ok(sum)
+}
+
+/// Throw away generated results so the next job recreates them. The user's own title stays.
+pub async fn discard(db: &Db, audio: &Path, transcript_too: bool) {
+    if transcript_too {
+        let _ = tokio::fs::remove_file(transcript_path(audio)).await;
+    }
+    let _ = tokio::fs::remove_file(summary_path(audio)).await;
+    let _ = db.set_title_ai(audio, None);
+    let _ = db.set_error(audio, None);
+}
+
+/// Transcribe, summarize and title `jobs` one at a time. Failures are counted in
+/// `sum.failed` (which makes the scheduler come back) and remembered per recording.
+pub async fn run_jobs(db: &Db, rule: &SyncRule, jobs: &[Job], emit: &(dyn Fn(Event) + Send + Sync), sum: &mut Summary) {
+    if jobs.is_empty() {
+        return;
+    }
+    emit(Event::Info(format!("전사 · 요약 대상 {}개", jobs.len())));
+    let t = match Transcriber::connect().await {
+        Ok(t) => t,
+        Err(e) => {
+            sum.failed += jobs.len();
+            for job in jobs {
+                let _ = db.set_error(&job.audio, Some(&format!("{e:#}")));
             }
-            Ok(t) => {
-                let prompt = match rule.summary_prompt.trim() {
-                    "" => crate::models::DEFAULT_SUMMARY_PROMPT,
-                    p => p,
-                };
-                for (i, job) in jobs.iter().enumerate() {
-                    let name = job.audio.strip_prefix(&root).unwrap_or(&job.audio).display().to_string();
-                    let what = match (job.transcript, job.summary) {
-                        (true, true) => "전사 · 요약",
-                        (true, false) => "전사",
-                        _ => "요약",
-                    };
-                    emit(Event::Progress { current: i + 1, total: jobs.len(), name: &format!("{what} 중 · {name}") });
-                    let (txt, md) = (transcript_path(&job.audio), summary_path(&job.audio));
-                    // With the transcript already there, summarize its text instead of re-uploading audio.
-                    let upload = if job.transcript { &job.audio } else { &txt };
-                    let res = t.process(upload, job.transcript.then_some(txt.as_path()), job.summary.then_some((md.as_path(), prompt))).await;
-                    // Count what actually landed on disk: a failed summary still leaves the transcript.
-                    sum.transcribed += usize::from(job.transcript && txt.exists());
-                    sum.summarized += usize::from(job.summary && md.exists());
-                    match res {
-                        Ok(()) => emit(Event::Info(format!("{what} 완료: {name}"))),
-                        Err(e) => {
-                            sum.failed += 1;
-                            emit(Event::Error(format!("{what} 실패: {name} :: {e:#}")));
-                        }
-                    }
+            emit(Event::Error(format!("전사 불가 :: {e:#}")));
+            emit(Event::Working(None));
+            return;
+        }
+    };
+    let root = Path::new(rule.local_path.trim());
+    let prompt = match rule.summary_prompt.trim() {
+        "" => crate::models::DEFAULT_SUMMARY_PROMPT,
+        p => p,
+    };
+    for (i, job) in jobs.iter().enumerate() {
+        let name = job.audio.strip_prefix(root).unwrap_or(&job.audio).display().to_string();
+        let what = match (job.transcript, job.summary) {
+            (true, true) => "전사 · 요약",
+            (true, false) => "전사",
+            (false, true) => "요약",
+            (false, false) => "제목 생성",
+        };
+        emit(Event::Progress { current: i + 1, total: jobs.len(), name: &format!("{what} 중 · {name}") });
+        emit(Event::Working(Some(&job.audio)));
+        let (txt, md) = (transcript_path(&job.audio), summary_path(&job.audio));
+        // With the transcript already there, work from its text instead of re-uploading audio.
+        let upload = if job.transcript { &job.audio } else { &txt };
+        let res = t.process(upload, job.transcript.then_some(txt.as_path()), job.summary.then_some((md.as_path(), prompt)), job.title).await;
+        // Count what actually landed on disk: a failed summary still leaves the transcript.
+        sum.transcribed += usize::from(job.transcript && txt.exists());
+        sum.summarized += usize::from(job.summary && md.exists());
+        match res {
+            Ok(title) => {
+                if let Some(title) = &title {
+                    let _ = db.set_title_ai(&job.audio, Some(title));
                 }
+                let _ = db.set_error(&job.audio, None);
+                emit(Event::Info(format!("{what} 완료: {name}")));
+            }
+            Err(e) => {
+                sum.failed += 1;
+                let _ = db.set_error(&job.audio, Some(&format!("{e:#}")));
+                emit(Event::Error(format!("{what} 실패: {name} :: {e:#}")));
             }
         }
+        emit(Event::Working(None));
     }
-    Ok(sum)
 }
 
 #[cfg(test)]

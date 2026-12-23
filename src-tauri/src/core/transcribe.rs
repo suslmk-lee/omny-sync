@@ -61,6 +61,25 @@ fn strip_citations(text: &str) -> String {
     out
 }
 
+const TITLE_RULE: &str = "첫 줄에는 이 녹음의 제목만 적어 주세요. 형식은 '제목: ' 뒤에 30자 이내 한국어 명사구이고, 따옴표나 출처 표시는 붙이지 않습니다.";
+
+fn clean_title(raw: &str) -> Option<String> {
+    let t: String = raw.trim().trim_matches(|c: char| c.is_whitespace() || "\"'“”‘’*#`".contains(c)).chars().take(80).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Split an answer that was asked to start with a `제목: …` line into the title and the rest.
+/// Without that line there is no title and the whole answer is the rest.
+fn split_title(answer: &str) -> (Option<String>, &str) {
+    let answer = answer.trim_start();
+    let (first, rest) = answer.split_once('\n').unwrap_or((answer, ""));
+    let line = first.trim().trim_start_matches(['#', '*', ' ']);
+    match line.strip_prefix("제목") {
+        Some(t) if t.trim_start().starts_with([':', '：']) => (clean_title(t.trim_start().trim_start_matches([':', '：'])), rest.trim_start()),
+        _ => (None, answer),
+    }
+}
+
 /// Write through a temp file so a half-written result never sits under the real name.
 async fn write_atomic(dest: &Path, text: &str) -> Result<()> {
     let tmp = PathBuf::from(format!("{}.part", dest.display()));
@@ -119,18 +138,27 @@ impl Transcriber {
         Ok(Self { cli, notebook })
     }
 
-    /// Upload `file` (a recording, or an existing transcript when only the summary is
-    /// missing) and save what was asked for. Each result is saved as soon as it exists, so
-    /// a failed summary still leaves the transcript. The upload is removed either way.
-    pub async fn process(&self, file: &Path, transcript: Option<&Path>, summary: Option<(&Path, &str)>) -> Result<()> {
+    /// Upload `file` (a recording, or an existing transcript when that is all that is needed)
+    /// and produce what was asked for: transcript and summary go to the given paths, the
+    /// title is returned. Each result is saved as soon as it exists, so a failed summary
+    /// still leaves the transcript. The upload is removed either way.
+    pub async fn process(&self, file: &Path, transcript: Option<&Path>, summary: Option<(&Path, &str)>, title: bool) -> Result<Option<String>> {
         let nb = self.notebook.as_str();
         // The CLI refuses paths that pass through a symlink (/tmp, some cloud folders).
         let file = tokio::fs::canonicalize(file).await?;
         let file = file.to_str().context("경로가 UTF-8이 아닙니다")?;
         let added = run(&self.cli, &["source", "add", file, "--type", "file", "-n", nb, "--json"], Duration::from_secs(900)).await?;
         let source = json_str(&added, "/source/id")?;
+        // `--new`: this notebook is scratch space, so never continue an old conversation.
+        let ask = |prompt: String| {
+            let source = source.clone();
+            async move {
+                let asked = run(&self.cli, &["ask", "-n", nb, "-s", &source, "--new", "--json", "--", &prompt], Duration::from_secs(600)).await?;
+                Ok::<_, anyhow::Error>(strip_citations(json_str(&asked, "/answer")?.trim()))
+            }
+        };
 
-        let res: Result<()> = async {
+        let res: Result<Option<String>> = async {
             // Long recordings take a while to index.
             run(&self.cli, &["source", "wait", &source, "-n", nb, "--timeout", "1800", "--json"], Duration::from_secs(1860)).await?;
             if let Some(dest) = transcript {
@@ -142,16 +170,24 @@ impl Transcriber {
                 fetched?;
                 tokio::fs::rename(&tmp, dest).await?;
             }
-            if let Some((dest, prompt)) = summary {
-                // `--new`: this notebook is scratch space, so never continue an old conversation.
-                let asked = run(&self.cli, &["ask", "-n", nb, "-s", &source, "--new", "--json", "--", prompt], Duration::from_secs(600)).await?;
-                let answer = strip_citations(json_str(&asked, "/answer")?.trim());
-                if answer.is_empty() {
-                    bail!("NotebookLM이 빈 요약을 돌려주었습니다");
+            match summary {
+                // One question for both when both are wanted: it costs the same as the summary alone.
+                Some((dest, prompt)) => {
+                    let answer = ask(if title { format!("{TITLE_RULE} 둘째 줄부터는 다음 지시를 따르세요.\n{prompt}") } else { prompt.to_owned() }).await?;
+                    let (found, body) = if title { split_title(&answer) } else { (None, answer.as_str()) };
+                    if body.trim().is_empty() {
+                        bail!("NotebookLM이 빈 요약을 돌려주었습니다");
+                    }
+                    write_atomic(dest, &format!("{}\n", body.trim_end())).await?;
+                    Ok(found)
                 }
-                write_atomic(dest, &format!("{answer}\n")).await?;
+                None if title => {
+                    let answer = ask(format!("{TITLE_RULE} 다른 내용은 적지 마세요.")).await?;
+                    // Asked for nothing but the title: accept a bare one-liner too.
+                    Ok(split_title(&answer).0.or_else(|| clean_title(answer.lines().next().unwrap_or_default())))
+                }
+                None => Ok(None),
             }
-            Ok(())
         }
         .await;
         if let Err(e) = run(&self.cli, &["source", "delete", &source, "-n", nb, "-y", "--json"], SHORT).await {
@@ -183,6 +219,16 @@ mod tests {
         assert_eq!(strip_citations("닫히지 않은 [1"), "닫히지 않은 [1");
     }
 
+    #[test]
+    fn title_line_is_split_off() {
+        assert_eq!(split_title("제목: 주간 회의 정리\n\n**한 줄 요약**\n내용"), (Some("주간 회의 정리".into()), "**한 줄 요약**\n내용"));
+        assert_eq!(split_title("**제목: \"출시 일정\"**\n본문"), (Some("출시 일정".into()), "본문"));
+        assert_eq!(split_title("제목 : 한 줄만"), (Some("한 줄만".into()), ""));
+        assert_eq!(split_title("**한 줄 요약**\n제목 없음"), (None, "**한 줄 요약**\n제목 없음"));
+        assert_eq!(split_title("제목없는 문장입니다\n본문").0, None);
+        assert_eq!(clean_title("  **  "), None);
+    }
+
     /// Talks to the real NotebookLM account:
     /// `OMNISYNC_TEST_AUDIO=/path/to.m4a cargo test real_transcription -- --ignored --nocapture`
     #[tokio::test]
@@ -194,8 +240,14 @@ mod tests {
         let (txt, md, md2) = (dir.join("a.txt"), dir.join("a.summary.md"), dir.join("b.summary.md"));
         let t = Transcriber::connect().await.unwrap();
         let prompt = crate::models::DEFAULT_SUMMARY_PROMPT;
-        t.process(&audio, Some(&txt), Some((&md, prompt))).await.unwrap();
-        t.process(&txt, None, Some((&md2, prompt))).await.unwrap(); // summary from an existing transcript
+        let title = t.process(&audio, Some(&txt), Some((&md, prompt)), true).await.unwrap();
+        println!("title: {title:?}");
+        assert!(title.is_some());
+        assert!(!std::fs::read_to_string(&md).unwrap().contains("제목:"));
+        t.process(&txt, None, Some((&md2, prompt)), false).await.unwrap(); // summary from an existing transcript
+        let only_title = t.process(&txt, None, None, true).await.unwrap();
+        println!("title only: {only_title:?}");
+        assert!(only_title.is_some());
         for f in [&txt, &md, &md2] {
             let text = std::fs::read_to_string(f).unwrap();
             println!("{}: {} chars", f.file_name().unwrap().to_string_lossy(), text.chars().count());
