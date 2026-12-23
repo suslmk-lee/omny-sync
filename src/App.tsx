@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import icon from "./icon.png";
 import Api from "./Api";
 import Files from "./Files";
 import { useUpdater } from "./Updater";
@@ -96,7 +97,10 @@ export default function App() {
   return (
     <main className="flex h-screen flex-col gap-3 overflow-y-auto bg-slate-50 p-4 text-slate-900">
       <header className="flex shrink-0 items-center gap-3">
-        <h1 className="text-lg font-semibold">OmniSync</h1>
+        <h1 className="flex items-center gap-2 text-lg font-semibold">
+          <img src={icon} alt="" className="h-7 w-7" />
+          OmniSync
+        </h1>
         {updater.chip}
         <nav role="tablist" className="ml-2 flex gap-1 rounded-md bg-slate-200/70 p-1">
           {(["settings", "files", "api"] as const).map((t) => (
