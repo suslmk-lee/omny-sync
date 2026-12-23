@@ -22,7 +22,7 @@ Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 | 보관함 | 모든 규칙이 받은 파일. 제목 · 전사 · 요약 보기, 제목 수정, 다시 만들기 |
 | 소스 | 저장소 계정(연결 · 해제)과 동기화 규칙(여러 개, 규칙별 켜기 · 끄기 · 즉시 동기화) |
 | 처리 | 전사 엔진 상태 확인, 요약 지시문 |
-| 내보내기 | 로컬 API |
+| 내보내기 | Slack · 메일 전송 대상, 승인 대기, 전송 기록, 로컬 API |
 | 설정 | 버전과 업데이트 확인 |
 
 ## 저장소 계정 연결 (Google Drive)
@@ -42,10 +42,11 @@ Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 | `src-tauri/src/connectors/gdrive.rs` | Google Drive :: OAuth2(루프백 + PKCE), 목록, 변경 확인, 다운로드/Export |
 | `src-tauri/src/core/sync.rs` | 커넥터 무관 동기화 엔진 :: 경로 계획, 중복 방지, 전사 · 요약 작업 |
 | `src-tauri/src/core/transcribe.rs` | NotebookLM CLI로 전사 · 제목 · 요약, 엔진 상태 확인 |
-| `src-tauri/src/db.rs` | SQLite :: `accounts`, `sync_rules`, `items`, `recordings`, `activity`, `settings` (`PRAGMA user_version`으로 구조 변경 관리) |
+| `src-tauri/src/db.rs` | SQLite :: `accounts`, `sync_rules`, `items`, `recordings`, `destinations`, `deliveries`, `activity`, `settings` (`PRAGMA user_version`으로 구조 변경 관리) |
 | `src-tauri/src/files.rs` · `api.rs` | 보관함 조회, 로컬 HTTP API |
+| `src-tauri/src/deliver.rs` | Slack · 메일 전송, 메시지 구성 |
 | `src-tauri/src/lib.rs` | Tauri 커맨드, 트레이, 규칙별 스케줄러 |
-| `src/App.tsx` 외 | 화면 :: `Library` · `Sources` · `Processing` · `Api` · `Activity` · `Updater` |
+| `src/App.tsx` 외 | 화면 :: `Library` · `Sources` · `Processing` · `Export` · `Api` · `Activity` · `Updater` |
 
 새 저장소 추가 :: `connectors/<name>.rs`에 trait 구현 → `providers()`에 설명 추가, `create()`에 한 줄. 화면과 `core/`는 수정하지 않는다 (연결 입력란과 원격 위치 이름은 `Provider`가 알려 준다).
 
@@ -83,6 +84,20 @@ notebooklm login
 - 전사할 때 NotebookLM이 내용 기준으로 제목을 붙인다 (요약과 같은 질문으로 함께 받음)
 - `보관함`에서 `제목 수정`으로 바꿀 수 있다. 직접 쓴 제목은 다시 전사해도 유지되고, 비우면 AI 제목으로 돌아간다
 - 제목은 앱 DB에 저장한다. 실제 파일 이름은 바꾸지 않는다
+
+## Slack · 메일로 보내기
+
+`내보내기` 메뉴에서 전송 대상을 추가하면, 동기화 중 요약이 새로 만들어진 녹음의 제목과 요약을 보낸다.
+
+- Slack :: 채널의 Incoming Webhook 주소 (`https://hooks.slack.com/…`만 허용)
+- 메일 :: SMTP 서버 (포트 465는 TLS, 그 외는 STARTTLS). Gmail은 앱 비밀번호 사용
+- 전송 방식 :: `확인 후 전송`(기본, 승인 대기에서 미리보기 후 보냄) 또는 `자동 전송`(시험 전송이 성공한 대상만 선택 가능)
+- 대상마다 적용할 규칙을 고를 수 있고, 전사문 전체는 따로 켜야 함께 보낸다
+- 같은 녹음을 같은 대상에 자동으로 두 번 보내지 않는다. 요약을 다시 만들어도 다시 보내지 않으며, 다시 보내려면 `다시 보내기`를 누른다
+- 일시적인 실패는 1 · 2 · 4 · 8분 뒤 다시 시도하고, 주소 오류 · 권한 오류는 멈춘 뒤 `실패`로 표시한다
+- 전송 도중 앱이 꺼지면 `결과 불명`으로 남기고 자동으로 다시 보내지 않는다
+- Webhook 주소와 SMTP 비밀번호는 OS 키체인(`omni-sync` / `destination:<id>`)에 보관한다
+- 보관함에서 녹음을 골라 `보내기`로 바로 보낼 수도 있다
 
 ## 로컬 API
 

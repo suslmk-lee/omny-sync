@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Confirm, small } from "./bits";
+import type { Destination } from "./Export";
 import { btn, btnGhost, card, input } from "./ui";
 
 type Item = {
@@ -19,6 +20,7 @@ type Item = {
   title_edited: boolean;
   status: "processing" | "failed" | "pending" | null;
   error: string | null;
+  deliveries: { id: number; destination_id: number; status: string; sent_at: number | null }[];
 };
 type View = "transcript" | "summary";
 
@@ -78,7 +80,12 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
   const [copied, setCopied] = useState(false);
   const [draft, setDraft] = useState<string | null>(null); // title being edited
   const [local, setLocal] = useState(0); // re-read after an edit made here
+  const [destinations, setDestinations] = useState<Destination[]>([]);
   const list = useRef<HTMLUListElement>(null);
+
+  useEffect(() => {
+    invoke<Destination[]>("list_destinations").then((d) => setDestinations(d.filter((x) => x.enabled)), () => {});
+  }, [stamp]);
 
   useEffect(() => {
     invoke<Item[]>("list_local_files").then(
@@ -132,6 +139,13 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
   const saveTitle = (title: string) => target && run("set_title", { ...target, title }).then(() => setDraft(null));
   const reprocess = (what: "transcript" | "summary" | "retry") => target && run("reprocess_file", { ...target, what });
   const copy = () => navigator.clipboard.writeText(text ?? "").then(() => setCopied(true));
+  const sendTo = (d: Destination) => target && run("send_now", { destinationId: d.id, ...target });
+  const sentLabel = (d: Destination) => {
+    const sent = file?.deliveries.find((x) => x.destination_id === d.id);
+    if (!sent) return d.name;
+    const state = { sent: `전송됨 ${sent.sent_at ? when(sent.sent_at) : ""}`, pending: "승인 대기", failed: "재시도 예정", stopped: "실패", unknown: "결과 불명", skipped: "보내지 않음", sending: "전송 중" }[sent.status];
+    return `${d.name} · ${state ?? sent.status}`;
+  };
 
   const tab = (v: View, label: string, has: boolean) => (
     <button
@@ -264,6 +278,20 @@ export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: 
                 </div>
                 {view === "summary" && file.summary && <Confirm label="요약 다시 만들기" disabled={syncing} onConfirm={() => reprocess("summary")} />}
                 {view === "transcript" && file.transcript && <Confirm label="다시 전사" disabled={syncing} onConfirm={() => reprocess("transcript")} />}
+              </div>
+            )}
+            {file.summary && destinations.length > 0 && (
+              <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                보내기
+                {destinations.map((d) => (
+                  <Confirm
+                    key={d.id}
+                    label={sentLabel(d)}
+                    armedLabel={file.deliveries.some((x) => x.destination_id === d.id && x.status === "sent") ? "이미 보냈습니다. 한 번 더 누르면 다시 전송" : `한 번 더 누르면 ${d.name}(으)로 전송`}
+                    disabled={syncing}
+                    onConfirm={() => sendTo(d)}
+                  />
+                ))}
               </div>
             )}
             <div className="min-h-0 flex-1 overflow-y-auto rounded bg-slate-50 p-3 text-sm leading-relaxed text-slate-800">

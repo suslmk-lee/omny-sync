@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import icon from "./icon.png";
 import Activity from "./Activity";
-import Api from "./Api";
+import Export from "./Export";
 import { Alert } from "./bits";
 import Library from "./Library";
 import Processing from "./Processing";
@@ -16,7 +16,7 @@ const PAGES: { id: Page; label: string; hint: string; icon: string }[] = [
   { id: "library", label: "보관함", hint: "받은 파일과 전사 · 요약", icon: "M4 5h16M4 12h16M4 19h10" },
   { id: "sources", label: "소스", hint: "저장소 계정과 동기화 규칙", icon: "M7 18a4 4 0 0 1-.6-7.96A5.5 5.5 0 0 1 17.2 9.1 4.5 4.5 0 0 1 17 18H7Z" },
   { id: "processing", label: "처리", hint: "전사 · 제목 · 요약", icon: "M4 12h2M8 7v10M12 4v16M16 8v8M20 11v2" },
-  { id: "export", label: "내보내기", hint: "다른 곳으로 보내기와 API", icon: "M12 15V4m0 0L8 8m4-4 4 4M5 14v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" },
+  { id: "export", label: "내보내기", hint: "Slack · 메일로 보내기와 API", icon: "M12 15V4m0 0L8 8m4-4 4 4M5 14v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" },
   { id: "settings", label: "설정", hint: "앱 정보와 업데이트", icon: "M5 7h9m4 0h1M5 12h2m4 0h8M5 17h11m4 0h-1M16 5v4M9 10v4M18 15v4" },
 ];
 
@@ -27,6 +27,7 @@ export default function App() {
   const [progress, setProgress] = useState<Progress | null>(null);
   const [stamp, setStamp] = useState(0); // bumped when the synced folders may have changed
   const [error, setError] = useState("");
+  const [waiting, setWaiting] = useState(0); // deliveries awaiting approval
   const updater = useUpdater();
 
   const refresh = () =>
@@ -36,9 +37,13 @@ export default function App() {
     );
   const sync = (ruleId?: number) => invoke("sync_now", { ruleId: ruleId ?? null }).then(() => setError(""), (e) => setError(String(e)));
 
+  const countWaiting = () => invoke<{ status: string }[]>("list_deliveries").then((d) => setWaiting(d.filter((x) => x.status === "pending").length), () => {});
+
   useEffect(() => {
     refresh();
+    countWaiting();
     const subs = [
+      listen("deliveries-changed", countWaiting),
       listen<Progress>("sync-progress", (e) => setProgress(e.payload)),
       listen("files-changed", () => setStamp((n) => n + 1)),
       listen<boolean>("sync-state", (e) => {
@@ -79,6 +84,9 @@ export default function App() {
               </svg>
               <span className="flex-1 text-left">{p.label}</span>
               {p.id === "sources" && disconnected > 0 && <span className="h-2 w-2 rounded-full bg-amber-500" title="연결되지 않은 계정이 있습니다" />}
+              {p.id === "export" && waiting > 0 && (
+                <span className="rounded-full bg-blue-600 px-1.5 text-[10px] font-semibold leading-4 text-white" title="승인을 기다리는 전송이 있습니다">{waiting}</span>
+              )}
             </button>
           ))}
         </nav>
@@ -102,15 +110,7 @@ export default function App() {
           {page === "library" && <Library stamp={stamp} syncing={syncing} hasRules={overview.rules.length > 0} onSetup={() => go("sources")} />}
           {page === "sources" && <Sources overview={overview} syncing={syncing} refresh={refresh} onSync={sync} />}
           {page === "processing" && <Processing />}
-          {page === "export" && (
-            <>
-              <Api />
-              <section className={card}>
-                <h2 className="text-sm font-semibold">Slack · 메일로 보내기</h2>
-                <p className="mt-1 text-xs text-slate-500">요약이 만들어지면 지정한 Slack 채널이나 메일로 보내는 기능은 다음 버전에서 제공됩니다.</p>
-              </section>
-            </>
-          )}
+          {page === "export" && <Export rules={overview.rules} />}
           {page === "settings" && (
             <>
               <section className={card + " flex items-center justify-between gap-4"}>
