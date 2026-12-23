@@ -182,11 +182,14 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Scheduler: checks once a minute whether the rule's interval has elapsed.
-            // polling only; switch to Drive's changes.watch if near-real-time matters.
+            // Scheduler: once the rule's interval has elapsed, ask the connector whether anything
+            // changed and only then run a sync.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last = Instant::now();
+                // The rule as of the last fully successful sync. While it is unchanged, a
+                // "no changes" answer from the connector is enough to skip the run.
+                let mut settled: Option<String> = None;
                 for tick in 0u64.. {
                     // Update check at startup and every 6 hours; release builds only.
                     if !cfg!(debug_assertions) && tick % 360 == 0 {
@@ -195,11 +198,26 @@ pub fn run() {
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(60)).await;
-                    let minutes = handle.state::<AppState>().db.get_rule().map(|r| r.interval_minutes).unwrap_or(0);
-                    if minutes > 0 && last.elapsed() >= Duration::from_secs(minutes * 60) {
-                        last = Instant::now();
-                        let _ = run_sync(&handle).await;
+                    let state = handle.state::<AppState>();
+                    let Ok(rule) = state.db.get_rule() else { continue };
+                    if rule.interval_minutes == 0 || last.elapsed() < Duration::from_secs(rule.interval_minutes * 60) {
+                        continue;
                     }
+                    last = Instant::now();
+                    let snapshot = serde_json::to_string(&rule).ok();
+                    if settled.is_some() && settled == snapshot {
+                        if let Some(conn) = state.connectors.get(rule.source_type.as_str()) {
+                            // On error fall through to a full sync, which reports the problem.
+                            if matches!(conn.has_changes(&rule.folder_id).await, Ok(false)) {
+                                tracing::debug!("no remote changes, skipping scheduled sync");
+                                continue;
+                            }
+                        }
+                    }
+                    settled = match run_sync(&handle).await {
+                        Ok(s) if s.failed == 0 => snapshot,
+                        _ => None, // retry in full next time
+                    };
                 }
             });
             Ok(())

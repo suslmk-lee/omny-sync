@@ -15,6 +15,11 @@ pub trait StorageConnector: Send + Sync {
     async fn sign_out(&self) -> Result<()>;
     /// List every file under `folder_id` (recursively) that passes `filter`.
     async fn list_files(&self, folder_id: &str, filter: &FileFilter) -> Result<Vec<FileMetadata>>;
+    /// Cheap check for the scheduler: could anything under `folder_id` have changed since
+    /// the last `list_files`? Connectors without a change feed keep the default (always yes).
+    async fn has_changes(&self, _folder_id: &str) -> Result<bool> {
+        Ok(true)
+    }
     /// Write the file's content to `dest_path`. Takes the full metadata (not just the id)
     /// because cloud-only documents need their export type.
     async fn download_file(&self, file: &FileMetadata, dest_path: &Path) -> Result<()>;

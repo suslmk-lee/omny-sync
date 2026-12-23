@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::Path,
     time::{Duration, Instant},
 };
@@ -78,9 +79,51 @@ struct DriveFile {
     created_time: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeList {
+    next_page_token: Option<String>,
+    new_start_page_token: Option<String>,
+    #[serde(default)]
+    changes: Vec<Change>,
+}
+
+#[derive(Deserialize)]
+struct Change {
+    #[serde(default)]
+    removed: bool,
+    file: Option<ChangedFile>,
+}
+
+#[derive(Deserialize)]
+struct ChangedFile {
+    #[serde(default)]
+    parents: Vec<String>,
+    #[serde(default)]
+    trashed: bool,
+}
+
+/// A change matters if it left a live file or folder directly inside a folder we sync.
+/// Deletions don't: nothing is ever removed locally.
+fn is_relevant(change: &Change, folders: &HashSet<String>) -> bool {
+    match &change.file {
+        Some(f) if !change.removed && !f.trashed => f.parents.iter().any(|p| folders.contains(p)),
+        _ => false,
+    }
+}
+
+/// Where the account's change feed stood when a folder tree was last listed.
+struct Watch {
+    root: String,
+    folders: HashSet<String>,
+    page_token: String,
+}
+
 #[derive(Default)]
 pub struct GDrive {
     http: reqwest::Client,
+    /// Kept in memory only: after a restart the first scheduled run is a full listing.
+    watch: Mutex<Option<Watch>>,
     /// Cached access token and when it stops being usable.
     token: Mutex<Option<(String, Instant)>>,
 }
@@ -236,9 +279,19 @@ impl StorageConnector for GDrive {
     }
 
     async fn list_files(&self, folder_id: &str, filter: &FileFilter) -> Result<Vec<FileMetadata>> {
+        // Take the change-feed position before listing, so nothing that lands mid-listing is missed.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Start { start_page_token: String }
+        let start = self.http.get(format!("{API}/changes/startPageToken")).bearer_auth(self.access_token().await?).query(&[("supportsAllDrives", "true")]);
+        let page_token = check(start.send().await?).await?.json::<Start>().await?.start_page_token;
+
+        let root = parse_folder_id(folder_id).to_string();
+        let mut folders = HashSet::new();
         let mut out = Vec::new();
-        let mut stack = vec![(parse_folder_id(folder_id).to_string(), String::new())];
+        let mut stack = vec![(root.clone(), String::new())];
         while let Some((folder, dir)) = stack.pop() {
+            folders.insert(folder.clone());
             // The folder id is user input going into a query string literal: escape it.
             let q = format!("'{}' in parents and trashed = false", folder.replace('\\', "\\\\").replace('\'', "\\'"));
             let mut page: Option<String> = None;
@@ -294,7 +347,34 @@ impl StorageConnector for GDrive {
                 }
             }
         }
+        *self.watch.lock().await = Some(Watch { root, folders, page_token });
         Ok(out)
+    }
+
+    async fn has_changes(&self, folder_id: &str) -> Result<bool> {
+        let mut guard = self.watch.lock().await;
+        let Some(watch) = guard.as_mut().filter(|w| w.root == parse_folder_id(folder_id)) else { return Ok(true) };
+        let mut relevant = false;
+        loop {
+            let req = self.http.get(format!("{API}/changes")).bearer_auth(self.access_token().await?).query(&[
+                ("pageToken", watch.page_token.as_str()),
+                ("fields", "nextPageToken,newStartPageToken,changes(removed,file(parents,trashed))"),
+                ("pageSize", "1000"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ]);
+            let list: ChangeList = check(req.send().await?).await?.json().await?;
+            relevant |= list.changes.iter().any(|c| is_relevant(c, &watch.folders));
+            match (list.next_page_token, list.new_start_page_token) {
+                (Some(next), _) => watch.page_token = next,
+                (None, Some(caught_up)) => {
+                    watch.page_token = caught_up;
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        Ok(relevant)
     }
 
     async fn download_file(&self, file: &FileMetadata, dest_path: &Path) -> Result<()> {
@@ -322,6 +402,18 @@ mod tests {
         assert_eq!(parse_folder_id("1AbC_d-E"), "1AbC_d-E");
         assert_eq!(parse_folder_id(" https://drive.google.com/drive/folders/1AbC_d-E?usp=sharing "), "1AbC_d-E");
         assert_eq!(parse_folder_id("https://drive.google.com/drive/u/0/folders/1AbC_d-E/"), "1AbC_d-E");
+    }
+
+    #[test]
+    fn only_changes_inside_synced_folders_count() {
+        let folders = HashSet::from(["root".to_string(), "sub".to_string()]);
+        let change = |json: &str| serde_json::from_str::<Change>(json).unwrap();
+        assert!(is_relevant(&change(r#"{"file":{"parents":["root"]}}"#), &folders)); // new or edited file
+        assert!(is_relevant(&change(r#"{"file":{"parents":["sub"]}}"#), &folders)); // in a subfolder
+        assert!(!is_relevant(&change(r#"{"file":{"parents":["elsewhere"]}}"#), &folders));
+        assert!(!is_relevant(&change(r#"{"file":{"parents":["root"],"trashed":true}}"#), &folders));
+        assert!(!is_relevant(&change(r#"{"removed":true}"#), &folders));
+        assert!(!is_relevant(&change(r#"{"file":{}}"#), &folders)); // shared item without parents
     }
 
     #[test]
