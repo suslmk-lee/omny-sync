@@ -140,8 +140,9 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
                 emit(Event::Error(format!("전사 불가 :: {e:#}")));
             }
             Ok(t) => {
-                for audio in &untranscribed {
+                for (i, audio) in untranscribed.iter().enumerate() {
                     let name = audio.strip_prefix(&root).unwrap_or(audio).display();
+                    emit(Event::Progress { current: i + 1, total: untranscribed.len(), name: &format!("전사 중 · {name}") });
                     match t.transcribe(audio, &transcript_path(audio)).await {
                         Ok(()) => {
                             sum.transcribed += 1;
