@@ -38,6 +38,10 @@ struct AppState {
     syncing: AtomicBool,
     /// The recording NotebookLM is working on right now.
     working: Mutex<Option<PathBuf>>,
+    /// Why transcription can't run right now (CLI missing, NotebookLM sign-in expired).
+    engine_problem: Mutex<Option<String>>,
+    /// Deliveries put up for approval since the last notification about them.
+    awaiting: std::sync::atomic::AtomicUsize,
     /// Held while sending to a destination, so nothing is ever sent twice at once.
     delivering: tokio::sync::Mutex<()>,
     http: reqwest::Client,
@@ -63,6 +67,18 @@ fn log(app: &AppHandle, level: &str, message: String) {
     }
     let _ = app.state::<AppState>().db.add_activity(level, &message);
     let _ = app.emit("log", serde_json::json!({ "level": level, "message": message }));
+}
+
+/// Tell the user about something that happened while they weren't looking. Says nothing
+/// when notifications are off or the window is already in front of them, and never
+/// includes what a recording says.
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let off = app.state::<AppState>().db.get_setting("notifications").ok().flatten().as_deref() == Some("0");
+    let watching = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
+    if !off && !watching {
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
 }
 
 // ---- Accounts and rules ----------------------------------------------------------------
@@ -92,6 +108,8 @@ struct AccountView {
 #[derive(Serialize)]
 struct Overview {
     syncing: bool,
+    /// Why transcription can't run, if the last attempt found out.
+    engine_problem: Option<String>,
     providers: Vec<Provider>,
     accounts: Vec<AccountView>,
     rules: Vec<SyncRule>,
@@ -115,7 +133,13 @@ fn get_overview(state: State<AppState>) -> Result<Overview, String> {
             account,
         })
         .collect();
-    Ok(Overview { syncing: state.syncing.load(Ordering::SeqCst), providers: connectors::providers(), accounts, rules })
+    Ok(Overview {
+        syncing: state.syncing.load(Ordering::SeqCst),
+        engine_problem: state.engine_problem.lock().unwrap().clone(),
+        providers: connectors::providers(),
+        accounts,
+        rules,
+    })
 }
 
 #[tauri::command]
@@ -212,6 +236,15 @@ fn forward(app: &AppHandle, event: Event, queue_for: Option<i64>) {
                 queue_deliveries(app, rule_id, audio);
             }
         }
+        Event::Engine(problem) => {
+            let was = std::mem::replace(&mut *app.state::<AppState>().engine_problem.lock().unwrap(), problem.clone());
+            if was.is_some() != problem.is_some() {
+                let _ = app.emit("overview-changed", ());
+            }
+            if was.is_none() && problem.is_some() {
+                notify(app, "전사를 진행할 수 없습니다", "NotebookLM 로그인이 필요합니다. OmniSync의 '처리' 메뉴에서 확인해 주세요.");
+            }
+        }
     }
 }
 
@@ -267,6 +300,19 @@ async fn run_rule(app: &AppHandle, rule: &SyncRule) -> Result<Summary, String> {
     })
     .await;
     flush_deliveries(app).await;
+    let name = rule.display_name();
+    match &res {
+        Ok(s) if s.downloaded > 0 || s.summarized > 0 => notify(app, &format!("{name} 동기화 완료"), &format!("새 파일 {}개 · 요약 {}건{}", s.downloaded, s.summarized, if s.failed > 0 { format!(" · 실패 {}건", s.failed) } else { String::new() })),
+        Err(e) if e.contains(connectors::gdrive::EXPIRED) => {
+            let _ = app.emit("overview-changed", ());
+            notify(app, "저장소 로그인이 만료되었습니다", &format!("'{name}' 규칙을 동기화하려면 OmniSync의 '소스'에서 계정을 다시 연결해 주세요."));
+        }
+        _ => {}
+    }
+    let awaiting = state.awaiting.swap(0, Ordering::SeqCst);
+    if awaiting > 0 {
+        notify(app, "전송 승인 대기", &format!("보내기 전 확인이 필요한 요약이 {awaiting}건 있습니다."));
+    }
     res
 }
 
@@ -399,8 +445,15 @@ fn set_summary_prompt(state: State<AppState>, prompt: String) -> Result<Processi
 
 /// Is the transcription engine installed and signed in? Takes a few seconds.
 #[tauri::command]
-async fn check_engine() -> transcribe::EngineStatus {
-    transcribe::diagnose().await
+async fn check_engine(app: AppHandle) -> transcribe::EngineStatus {
+    let status = transcribe::diagnose().await;
+    if status.installed && status.signed_in {
+        // The user fixed it (signed in again): stop warning before the next sync proves it.
+        if app.state::<AppState>().engine_problem.lock().unwrap().take().is_some() {
+            let _ = app.emit("overview-changed", ());
+        }
+    }
+    status
 }
 
 #[tauri::command]
@@ -448,6 +501,7 @@ fn queue_deliveries(app: &AppHandle, rule_id: i64, audio: &Path) {
     for dest in state.db.destinations().unwrap_or_default() {
         let config = deliver::Config::parse(&dest.config);
         if dest.enabled && config.covers(rule_id) && state.db.queue_delivery(dest.id, audio).is_ok() && !config.auto {
+            state.awaiting.fetch_add(1, Ordering::SeqCst);
             log(app, "info", format!("전송 승인 대기 :: {} → {}", audio.file_name().unwrap_or_default().to_string_lossy(), dest.name));
         }
     }
@@ -489,6 +543,9 @@ async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
             state.db.set_delivery(id, status, Some(&e.message), true).map_err(err)?;
             let next = if status == "failed" { "잠시 뒤 다시 시도합니다" } else { "내보내기에서 확인해 주세요" };
             log(app, "error", format!("전송 실패 :: {name} → {} :: {} ({next})", dest.name, e.message));
+            if status == "stopped" {
+                notify(app, "전송하지 못했습니다", &format!("'{}'(으)로 보내지 못한 요약이 있습니다. OmniSync의 '내보내기'에서 확인해 주세요.", dest.name));
+            }
             Err(e.message)
         }
     };
@@ -689,6 +746,43 @@ async fn send_now(app: AppHandle, destination_id: i64, rule_id: i64, path: Strin
         state.db.queue_delivery(destination_id, &audio).map_err(err)?
     };
     send_one(&app, id).await
+}
+
+// ---- Preferences -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct Preferences {
+    /// Start with the Mac, hidden in the menu bar.
+    autostart: bool,
+    notifications: bool,
+}
+
+#[tauri::command]
+fn get_preferences(app: AppHandle, state: State<AppState>) -> Preferences {
+    use tauri_plugin_autostart::ManagerExt;
+    Preferences {
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        notifications: state.db.get_setting("notifications").ok().flatten().as_deref() != Some("0"),
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, state: State<AppState>, enabled: bool) -> Result<Preferences, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let launcher = app.autolaunch();
+    if enabled { launcher.enable() } else { launcher.disable() }.map_err(err)?;
+    Ok(get_preferences(app, state))
+}
+
+#[tauri::command]
+fn set_notifications(app: AppHandle, state: State<AppState>, enabled: bool) -> Result<Preferences, String> {
+    state.db.set_setting("notifications", if enabled { "1" } else { "0" }).map_err(err)?;
+    if enabled {
+        use tauri_plugin_notification::NotificationExt;
+        // Shown right away so macOS asks for permission now, not in the middle of the night.
+        let _ = app.notification().builder().title("알림이 켜졌습니다").body("동기화 결과와 확인이 필요한 일을 알려 드립니다.").show();
+    }
+    Ok(get_preferences(app, state))
 }
 
 // ---- Local API ---------------------------------------------------------------------------
@@ -942,7 +1036,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
+        // Started at login, the app goes straight to the menu bar without opening its window.
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .setup(|app| {
+            if std::env::args().any(|a| a == "--hidden") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let update_item = MenuItem::with_id(app, "update", "업데이트 확인…", true, None::<&str>)?;
@@ -951,6 +1053,8 @@ pub fn run() {
                 connectors: Default::default(),
                 syncing: AtomicBool::new(false),
                 working: Default::default(),
+                engine_problem: Default::default(),
+                awaiting: Default::default(),
                 delivering: Default::default(),
                 http: Default::default(),
                 api_stop: Default::default(),
@@ -1033,6 +1137,9 @@ pub fn run() {
             set_summary_prompt,
             check_engine,
             get_activity,
+            get_preferences,
+            set_autostart,
+            set_notifications,
             list_destinations,
             save_destination,
             delete_destination,

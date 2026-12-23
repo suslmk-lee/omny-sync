@@ -24,6 +24,8 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const API: &str = "https://www.googleapis.com/drive/v3";
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+/// Error text for a sign-in that has to be redone; the app looks for it to notify the user.
+pub const EXPIRED: &str = "Google 로그인이 만료되었습니다. 소스에서 계정을 다시 연결해 주세요.";
 
 /// Everything secret about one account lives in one OS-keychain entry as JSON.
 #[derive(Default, Serialize, Deserialize)]
@@ -184,16 +186,26 @@ impl GDrive {
             }
         }
         let creds = Credentials::load(self.account).context("Google 계정이 연결되지 않았습니다")?;
-        let refresh = creds.refresh_token.context("Google 계정이 연결되지 않았습니다")?;
-        let tok = self
+        let refresh = creds.refresh_token.clone().context("Google 계정이 연결되지 않았습니다")?;
+        let refreshed = self
             .request_token(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &refresh),
                 ("client_id", &creds.client_id),
                 ("client_secret", &creds.client_secret),
             ])
-            .await
-            .context("토큰 갱신 실패 (계정을 다시 연결해 주세요)")?;
+            .await;
+        let tok = match refreshed {
+            Ok(tok) => tok,
+            // Google answers `invalid_grant` when the sign-in has expired or was revoked (after
+            // 7 days for OAuth clients in testing). Retrying can't fix that: drop the dead token,
+            // so the account shows up as disconnected and the user is asked to sign in again.
+            Err(e) if format!("{e:#}").contains("invalid_grant") => {
+                let _ = Credentials { refresh_token: None, ..creds }.save(self.account);
+                bail!("{EXPIRED}");
+            }
+            Err(e) => return Err(e.context("Google 토큰을 갱신하지 못했습니다")),
+        };
         Ok(tok.access_token)
     }
 }

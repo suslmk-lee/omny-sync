@@ -90,6 +90,8 @@ pub struct SyncRule {
     pub transcribe: bool,
     /// Also write a `.summary.md` next to each transcribed audio file.
     pub summarize: bool,
+    /// A file the user deleted locally stays deleted, instead of being downloaded again.
+    pub keep_deleted: bool,
     pub filter: FileFilter,
 }
 
@@ -118,6 +120,7 @@ impl Default for SyncRule {
             interval_minutes: 0,
             transcribe: false,
             summarize: false,
+            keep_deleted: false,
             filter: FileFilter::default(),
         }
     }

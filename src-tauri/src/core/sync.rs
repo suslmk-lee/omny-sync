@@ -57,6 +57,8 @@ pub enum Event<'a> {
     Working(Option<&'a Path>),
     /// A summary was just written for this recording.
     Summarized(&'a Path),
+    /// Whether the transcription engine could be reached: `Some(why)` when it could not.
+    Engine(Option<String>),
 }
 
 /// Local path (relative to the rule's folder) for each file, sanitized and collision-free.
@@ -90,9 +92,11 @@ fn plan_paths(files: &mut [FileMetadata], keep_hierarchy: bool) -> Vec<PathBuf> 
 
 /// Idempotency rule: skip only if we recorded this exact remote version at this exact path
 /// and the local file is still there.
-fn needs_download(prev: Option<&Download>, file: &FileMetadata, dest: &Path) -> bool {
+fn needs_download(prev: Option<&Download>, file: &FileMetadata, dest: &Path, keep_deleted: bool) -> bool {
     match prev {
-        Some(p) => p.md5 != file.md5 || p.modified_time != file.modified_time || Path::new(&p.local_path) != dest || !dest.exists(),
+        // With `keep_deleted`, a missing local copy of a version we already fetched means the
+        // user removed it on purpose. A new remote version still comes down.
+        Some(p) => p.md5 != file.md5 || p.modified_time != file.modified_time || Path::new(&p.local_path) != dest || (!keep_deleted && !dest.exists()),
         None => true,
     }
 }
@@ -119,9 +123,11 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
     for (i, (file, rel)) in files.iter().zip(&paths).enumerate() {
         emit(Event::Progress { current: i + 1, total, name: &file.name });
         let dest = root.join(rel);
-        if !needs_download(db.get_download(rule.id, &file.id)?.as_ref(), file, &dest) {
+        if !needs_download(db.get_download(rule.id, &file.id)?.as_ref(), file, &dest, rule.keep_deleted) {
             sum.skipped += 1;
-            jobs.extend(job_for(&dest, rule, db));
+            if dest.exists() {
+                jobs.extend(job_for(&dest, rule, db));
+            }
             continue;
         }
         // Download next to the target and rename, so an interrupted run never leaves a
@@ -187,10 +193,12 @@ pub async fn run_jobs(db: &Db, rule: &SyncRule, prompt: &str, jobs: &[Job], emit
                 let _ = db.set_error(&job.audio, Some(&format!("{e:#}")));
             }
             emit(Event::Error(format!("전사 불가 :: {e:#}")));
+            emit(Event::Engine(Some(format!("{e:#}"))));
             emit(Event::Working(None));
             return;
         }
     };
+    emit(Event::Engine(None));
     let root = Path::new(rule.local_path.trim());
     let prompt = match prompt.trim() {
         "" => crate::models::DEFAULT_SUMMARY_PROMPT,
@@ -263,13 +271,16 @@ mod tests {
         let f = file("a", "a.mp3", "");
         let rec = |md5: &str, t: &str, p: &Path| Download { md5: Some(md5.into()), modified_time: t.into(), local_path: p.to_string_lossy().into_owned() };
 
-        assert!(needs_download(None, &f, &dest));
-        assert!(!needs_download(Some(&rec("m1", "t1", &dest)), &f, &dest));
-        assert!(needs_download(Some(&rec("m2", "t1", &dest)), &f, &dest)); // content changed
-        assert!(needs_download(Some(&rec("m1", "t2", &dest)), &f, &dest)); // modified
-        assert!(needs_download(Some(&rec("m1", "t1", &dir.join("old.mp3"))), &f, &dest)); // target moved
+        assert!(needs_download(None, &f, &dest, false));
+        assert!(!needs_download(Some(&rec("m1", "t1", &dest)), &f, &dest, false));
+        assert!(needs_download(Some(&rec("m2", "t1", &dest)), &f, &dest, false)); // content changed
+        assert!(needs_download(Some(&rec("m1", "t2", &dest)), &f, &dest, false)); // modified
+        assert!(needs_download(Some(&rec("m1", "t1", &dir.join("old.mp3"))), &f, &dest, false)); // target moved
         std::fs::remove_file(&dest).unwrap();
-        assert!(needs_download(Some(&rec("m1", "t1", &dest)), &f, &dest)); // local copy deleted
+        assert!(needs_download(Some(&rec("m1", "t1", &dest)), &f, &dest, false)); // local copy deleted
+        assert!(!needs_download(Some(&rec("m1", "t1", &dest)), &f, &dest, true)); // ...and meant to stay deleted
+        assert!(needs_download(Some(&rec("m2", "t1", &dest)), &f, &dest, true)); // but a new version still comes
+        assert!(needs_download(None, &f, &dest, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
