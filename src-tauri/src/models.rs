@@ -34,6 +34,8 @@ pub struct FileFilter {
     /// 0 = unlimited.
     pub max_size_mb: u64,
     pub exclude: Vec<String>,
+    // `export` is a Google Drive option; it sits here until a second provider shows which
+    // options are really shared.
     /// Only files added or modified within the last N days; 0 = all.
     pub recent_days: u64,
     pub export: ExportFormat,
@@ -69,9 +71,15 @@ impl FileFilter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncRule {
+    /// 0 = not saved yet.
     pub id: i64,
-    pub source_type: String,
-    /// Folder ID, or a pasted folder URL.
+    /// Shown in lists; empty falls back to the local folder's name.
+    pub name: String,
+    /// The storage account this rule reads from.
+    pub account_id: i64,
+    /// Disabled rules are kept but never run.
+    pub enabled: bool,
+    /// Where to read from, in the provider's terms: for Google Drive a folder ID or URL.
     pub folder_id: String,
     pub local_path: String,
     /// true = mirror subfolders locally; false = flatten everything into `local_path`.
@@ -82,25 +90,34 @@ pub struct SyncRule {
     pub transcribe: bool,
     /// Also write a `.summary.md` next to each transcribed audio file.
     pub summarize: bool,
-    /// What NotebookLM is asked to produce the summary.
-    pub summary_prompt: String,
     pub filter: FileFilter,
 }
 
 pub const DEFAULT_SUMMARY_PROMPT: &str = "이 녹음의 내용을 한국어로 요약해 주세요.\n형식: 한 줄 요약, 핵심 내용 3~5개 항목, 결정 사항과 할 일(있는 경우만).";
 
+impl SyncRule {
+    /// Name to show: the user's, or the local folder's.
+    pub fn display_name(&self) -> String {
+        match self.name.trim() {
+            "" => std::path::Path::new(self.local_path.trim()).file_name().map_or_else(|| format!("규칙 {}", self.id), |n| n.to_string_lossy().into_owned()),
+            name => name.to_owned(),
+        }
+    }
+}
+
 impl Default for SyncRule {
     fn default() -> Self {
         Self {
-            id: 1,
-            source_type: "gdrive".into(),
+            id: 0,
+            name: String::new(),
+            account_id: 1,
+            enabled: true,
             folder_id: String::new(),
             local_path: String::new(),
             keep_hierarchy: true,
             interval_minutes: 0,
             transcribe: false,
             summarize: false,
-            summary_prompt: DEFAULT_SUMMARY_PROMPT.into(),
             filter: FileFilter::default(),
         }
     }

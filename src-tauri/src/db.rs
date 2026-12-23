@@ -1,14 +1,41 @@
 use std::{path::Path, sync::Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 
 use crate::models::SyncRule;
 
+/// What was downloaded for one remote file under one rule.
 pub struct Download {
     pub md5: Option<String>,
     pub modified_time: String,
     pub local_path: String,
+}
+
+/// A downloaded file as other parts of the app refer to it.
+pub struct ItemRef {
+    /// App-internal id; unique across rules and accounts.
+    pub id: i64,
+    /// The file's id at its storage provider.
+    pub remote_id: String,
+}
+
+/// A storage account the user connected. Its secrets live in the OS keychain.
+#[derive(Clone, Serialize)]
+pub struct Account {
+    pub id: i64,
+    pub provider: String,
+    pub label: String,
+}
+
+#[derive(Serialize)]
+pub struct Activity {
+    pub id: i64,
+    /// UTC, "YYYY-MM-DD HH:MM:SS".
+    pub at: String,
+    pub level: String,
+    pub message: String,
 }
 
 /// App-side metadata for a recording, keyed by the audio file's local path.
@@ -30,22 +57,78 @@ impl Recording {
 
 pub struct Db(Mutex<Connection>);
 
+/// Schema version this build reads and writes (`PRAGMA user_version`).
+const SCHEMA: i64 = 1;
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |_| Ok(())).optional()?.is_some())
+}
+
+/// Version 0 (up to app 0.1.8) knew one Google Drive account and one rule. Version 1 adds
+/// accounts, rule-scoped download records with an internal id, and a persistent activity log.
+fn migrate_to_v1(conn: &mut Connection, existed: bool) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS accounts (
+             id       INTEGER PRIMARY KEY,
+             provider TEXT NOT NULL,
+             label    TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS items (
+             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+             rule_id       INTEGER NOT NULL,
+             remote_id     TEXT NOT NULL,
+             md5           TEXT,
+             modified_time TEXT NOT NULL,
+             local_path    TEXT NOT NULL,
+             downloaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             UNIQUE (rule_id, remote_id)
+         );
+         CREATE INDEX IF NOT EXISTS items_local_path ON items (local_path);
+         CREATE TABLE IF NOT EXISTS activity (
+             id      INTEGER PRIMARY KEY AUTOINCREMENT,
+             at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             level   TEXT NOT NULL,
+             message TEXT NOT NULL
+         );",
+    )?;
+    if has_table(&tx, "downloads")? {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO items (rule_id, remote_id, md5, modified_time, local_path, downloaded_at)
+                 SELECT 1, file_id, md5, modified_time, local_path, downloaded_at FROM downloads;
+             DROP TABLE downloads;",
+        )?;
+    }
+    // Version 0 had exactly one Google Drive account; it becomes account 1 and keeps using
+    // the same keychain entry, so nobody has to sign in again.
+    if existed {
+        tx.execute("INSERT OR IGNORE INTO accounts (id, provider, label) VALUES (1, 'gdrive', 'Google Drive')", [])?;
+    }
+    let old_rule: Option<String> = tx.query_row("SELECT rule FROM sync_rules WHERE id = 1", [], |r| r.get(0)).optional()?;
+    if let Some(json) = old_rule {
+        // The summary instruction used to be per rule; it is one app-wide setting now.
+        let prompt = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["summary_prompt"].as_str().map(str::to_owned));
+        if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
+            tx.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('summary_prompt', ?1)", params![prompt])?;
+        }
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA}"))?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let existed = path.exists();
+        let mut conn = Connection::open(path)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA {
+            anyhow::bail!("이 데이터는 더 새로운 버전의 앱이 만든 것입니다. 앱을 업데이트해 주세요.");
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_rules (
                  id   INTEGER PRIMARY KEY,
                  rule TEXT NOT NULL            -- SyncRule as JSON
-             );
-             CREATE TABLE IF NOT EXISTS downloads (
-                 source_type   TEXT NOT NULL,
-                 file_id       TEXT NOT NULL,
-                 md5           TEXT,
-                 modified_time TEXT NOT NULL,
-                 local_path    TEXT NOT NULL,
-                 downloaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                 PRIMARY KEY (source_type, file_id)
              );
              CREATE TABLE IF NOT EXISTS recordings (
                  local_path TEXT PRIMARY KEY,
@@ -58,44 +141,123 @@ impl Db {
                  value TEXT NOT NULL
              );",
         )?;
+        if version < 1 {
+            if existed {
+                // Keep the pre-migration data next to the database, in case anything goes wrong.
+                let backup = path.with_extension("db.v0.bak");
+                if !backup.exists() {
+                    conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]).context("이전 데이터 백업 실패")?;
+                }
+            }
+            migrate_to_v1(&mut conn, existed).context("데이터 구조 변경 실패")?;
+        }
         Ok(Self(Mutex::new(conn)))
     }
 
-    // the UI edits a single rule (id 1); the table already holds many, add list/delete when the UI does.
-    pub fn get_rule(&self) -> Result<SyncRule> {
-        let json: Option<String> = self.0.lock().unwrap()
-            .query_row("SELECT rule FROM sync_rules WHERE id = 1", [], |r| r.get(0))
-            .optional()?;
-        Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+    // ---- Rules ---------------------------------------------------------------------------
+
+    pub fn rules(&self) -> Result<Vec<SyncRule>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, rule FROM sync_rules ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut rules = Vec::new();
+        for row in rows {
+            let (id, json) = row?;
+            // A row that no longer parses is skipped, never replaced by defaults: saving a
+            // default rule over it would silently lose the user's settings.
+            match serde_json::from_str::<SyncRule>(&json) {
+                Ok(rule) => rules.push(SyncRule { id, ..rule }),
+                Err(e) => tracing::error!("동기화 규칙 {id}를 읽을 수 없습니다: {e}"),
+            }
+        }
+        Ok(rules)
     }
 
-    pub fn save_rule(&self, rule: &SyncRule) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "INSERT INTO sync_rules (id, rule) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET rule = ?2",
-            params![rule.id, serde_json::to_string(rule)?],
-        )?;
+    pub fn rule(&self, id: i64) -> Result<SyncRule> {
+        self.rules()?.into_iter().find(|r| r.id == id).with_context(|| format!("동기화 규칙 {id}가 없습니다"))
+    }
+
+    /// Insert (`id` 0) or update a rule; returns its id.
+    pub fn save_rule(&self, rule: &SyncRule) -> Result<i64> {
+        let conn = self.0.lock().unwrap();
+        if rule.id == 0 {
+            conn.execute("INSERT INTO sync_rules (rule) VALUES (?1)", params![serde_json::to_string(rule)?])?;
+            let id = conn.last_insert_rowid();
+            conn.execute("UPDATE sync_rules SET rule = ?2 WHERE id = ?1", params![id, serde_json::to_string(&SyncRule { id, ..rule.clone() })?])?;
+            Ok(id)
+        } else {
+            conn.execute(
+                "INSERT INTO sync_rules (id, rule) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET rule = ?2",
+                params![rule.id, serde_json::to_string(rule)?],
+            )?;
+            Ok(rule.id)
+        }
+    }
+
+    /// Forget a rule and its download records. Files on disk stay.
+    pub fn delete_rule(&self, id: i64) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("DELETE FROM items WHERE rule_id = ?1", params![id])?;
+        conn.execute("DELETE FROM sync_rules WHERE id = ?1", params![id])?;
         Ok(())
     }
 
-    pub fn get_download(&self, source_type: &str, file_id: &str) -> Result<Option<Download>> {
+    // ---- Accounts ------------------------------------------------------------------------
+
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, provider, label FROM accounts ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok(Account { id: r.get(0)?, provider: r.get(1)?, label: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn account(&self, id: i64) -> Result<Account> {
+        self.accounts()?.into_iter().find(|a| a.id == id).with_context(|| format!("계정 {id}가 없습니다"))
+    }
+
+    pub fn add_account(&self, provider: &str, label: &str) -> Result<i64> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("INSERT INTO accounts (provider, label) VALUES (?1, ?2)", params![provider, label])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn delete_account(&self, id: i64) -> Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- Downloaded items ----------------------------------------------------------------
+
+    pub fn get_download(&self, rule_id: i64, remote_id: &str) -> Result<Option<Download>> {
         Ok(self.0.lock().unwrap()
             .query_row(
-                "SELECT md5, modified_time, local_path FROM downloads WHERE source_type = ?1 AND file_id = ?2",
-                params![source_type, file_id],
+                "SELECT md5, modified_time, local_path FROM items WHERE rule_id = ?1 AND remote_id = ?2",
+                params![rule_id, remote_id],
                 |r| Ok(Download { md5: r.get(0)?, modified_time: r.get(1)?, local_path: r.get(2)? }),
             )
             .optional()?)
     }
 
-    pub fn record_download(&self, source_type: &str, file_id: &str, d: &Download) -> Result<()> {
+    pub fn record_download(&self, rule_id: i64, remote_id: &str, d: &Download) -> Result<()> {
         self.0.lock().unwrap().execute(
-            "INSERT INTO downloads (source_type, file_id, md5, modified_time, local_path) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(source_type, file_id) DO UPDATE SET
+            "INSERT INTO items (rule_id, remote_id, md5, modified_time, local_path) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(rule_id, remote_id) DO UPDATE SET
                  md5 = ?3, modified_time = ?4, local_path = ?5, downloaded_at = CURRENT_TIMESTAMP",
-            params![source_type, file_id, d.md5, d.modified_time, d.local_path],
+            params![rule_id, remote_id, d.md5, d.modified_time, d.local_path],
         )?;
         Ok(())
     }
+
+    /// The download record behind a local file, if the app downloaded it.
+    pub fn item_for(&self, local_path: &Path) -> Result<Option<ItemRef>> {
+        Ok(self.0.lock().unwrap()
+            .query_row("SELECT id, remote_id FROM items WHERE local_path = ?1 ORDER BY id LIMIT 1", params![local_path.to_string_lossy()], |r| {
+                Ok(ItemRef { id: r.get(0)?, remote_id: r.get(1)? })
+            })
+            .optional()?)
+    }
+
+    // ---- Recording metadata --------------------------------------------------------------
 
     pub fn recording(&self, local_path: &Path) -> Result<Recording> {
         Ok(self.0.lock().unwrap()
@@ -129,12 +291,25 @@ impl Db {
         self.set_recording("error", local_path, error)
     }
 
-    /// The remote file id a local file was downloaded from; the stable id used by the API.
-    pub fn file_id_for(&self, local_path: &Path) -> Result<Option<String>> {
-        Ok(self.0.lock().unwrap()
-            .query_row("SELECT file_id FROM downloads WHERE local_path = ?1", params![local_path.to_string_lossy()], |r| r.get(0))
-            .optional()?)
+    // ---- Activity log --------------------------------------------------------------------
+
+    /// Append to the activity log, keeping only the most recent 2,000 entries.
+    pub fn add_activity(&self, level: &str, message: &str) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("INSERT INTO activity (level, message) VALUES (?1, ?2)", params![level, message])?;
+        conn.execute("DELETE FROM activity WHERE id <= (SELECT MAX(id) FROM activity) - 2000", [])?;
+        Ok(())
     }
+
+    /// The latest `limit` entries, oldest first.
+    pub fn activity(&self, limit: u32) -> Result<Vec<Activity>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, at, level, message FROM (SELECT * FROM activity ORDER BY id DESC LIMIT ?1) ORDER BY id")?;
+        let rows = stmt.query_map(params![limit], |r| Ok(Activity { id: r.get(0)?, at: r.get(1)?, level: r.get(2)?, message: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- Settings ------------------------------------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self.0.lock().unwrap().query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
@@ -146,5 +321,105 @@ impl Db {
             params![key, value],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database exactly as app 0.1.8 left it migrates without losing anything.
+    #[test]
+    fn version_0_data_survives_migration() {
+        let dir = std::env::temp_dir().join(format!("omni-sync-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omni-sync.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE sync_rules (id INTEGER PRIMARY KEY, rule TEXT NOT NULL);
+                   CREATE TABLE downloads (source_type TEXT NOT NULL, file_id TEXT NOT NULL, md5 TEXT, modified_time TEXT NOT NULL,
+                       local_path TEXT NOT NULL, downloaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (source_type, file_id));
+                   CREATE TABLE recordings (local_path TEXT PRIMARY KEY, title_ai TEXT, title_user TEXT, error TEXT);
+                   CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                   INSERT INTO sync_rules VALUES (1, '{"id":1,"source_type":"gdrive","folder_id":"F1","local_path":"/v","keep_hierarchy":true,
+                       "interval_minutes":5,"transcribe":true,"summarize":true,"summary_prompt":"내 지시문","filter":{"recent_days":7}}');
+                   INSERT INTO downloads (source_type, file_id, md5, modified_time, local_path) VALUES ('gdrive', 'idA', 'm', 't', '/v/a.m4a');
+                   INSERT INTO recordings VALUES ('/v/a.m4a', 'AI 제목', '내 제목', NULL);
+                   INSERT INTO settings VALUES ('api', '{"enabled":true,"port":47615}');"#,
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert!(dir.join("omni-sync.db.v0.bak").exists());
+        let rules = db.rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        let r = &rules[0];
+        assert_eq!((r.id, r.account_id, r.enabled, r.folder_id.as_str(), r.interval_minutes, r.transcribe, r.filter.recent_days), (1, 1, true, "F1", 5, true, 7));
+        let accounts = db.accounts().unwrap();
+        assert_eq!((accounts.len(), accounts[0].id, accounts[0].provider.as_str()), (1, 1, "gdrive"));
+        assert_eq!(db.get_download(1, "idA").unwrap().unwrap().local_path, "/v/a.m4a");
+        assert_eq!(db.item_for(Path::new("/v/a.m4a")).unwrap().unwrap().remote_id, "idA");
+        assert_eq!(db.recording(Path::new("/v/a.m4a")).unwrap().title(), Some("내 제목"));
+        assert_eq!(db.get_setting("summary_prompt").unwrap().as_deref(), Some("내 지시문"));
+        assert!(db.get_setting("api").unwrap().is_some());
+        drop(db);
+
+        // Opening again changes nothing; new rules and accounts get fresh ids.
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.rules().unwrap().len(), 1);
+        let id = db.save_rule(&SyncRule { name: "둘째".into(), ..Default::default() }).unwrap();
+        assert_eq!((id, db.rule(id).unwrap().name), (2, "둘째".to_string()));
+        // The same remote file under another rule is its own record.
+        db.record_download(2, "idA", &Download { md5: None, modified_time: "t".into(), local_path: "/w/a.m4a".into() }).unwrap();
+        assert_ne!(db.item_for(Path::new("/w/a.m4a")).unwrap().unwrap().id, db.item_for(Path::new("/v/a.m4a")).unwrap().unwrap().id);
+        db.delete_rule(2).unwrap();
+        assert!(db.get_download(2, "idA").unwrap().is_none() && db.get_download(1, "idA").unwrap().is_some());
+
+        for i in 0..2005 {
+            db.add_activity("info", &format!("m{i}")).unwrap();
+        }
+        let log = db.activity(5000).unwrap();
+        assert_eq!((log.len(), log.last().unwrap().message.as_str()), (2000, "m2004"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Migrates a copy of a real database: `OMNISYNC_TEST_DB=/path/to/omni-sync.db cargo test real_db -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_db_copy_migrates() {
+        let source = std::env::var("OMNISYNC_TEST_DB").expect("set OMNISYNC_TEST_DB");
+        let dir = std::env::temp_dir().join(format!("omni-sync-db-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("omni-sync.db");
+        std::fs::copy(&source, &path).unwrap();
+        let count = |conn: &Connection, table: &str| conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap_or(-1);
+        let before = Connection::open(&path).unwrap();
+        let (downloads, recordings) = (count(&before, "downloads"), count(&before, "recordings"));
+        drop(before);
+
+        let db = Db::open(&path).unwrap();
+        let conn = db.0.lock().unwrap();
+        println!("downloads {downloads} -> items {}, recordings {recordings} -> {}", count(&conn, "items"), count(&conn, "recordings"));
+        assert!(downloads < 0 || count(&conn, "items") == downloads);
+        assert_eq!(count(&conn, "recordings"), recordings);
+        drop(conn);
+        let rules = db.rules().unwrap();
+        println!("rules {}, accounts {}, prompt set: {}", rules.len(), db.accounts().unwrap().len(), db.get_setting("summary_prompt").unwrap().is_some());
+        for r in &rules {
+            println!("rule {} account {} enabled {} interval {} transcribe {} summarize {}", r.id, r.account_id, r.enabled, r.interval_minutes, r.transcribe, r.summarize);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_database_starts_empty() {
+        let dir = std::env::temp_dir().join(format!("omni-sync-db-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("omni-sync.db")).unwrap();
+        assert!(db.rules().unwrap().is_empty() && db.accounts().unwrap().is_empty());
+        assert!(!dir.join("omni-sync.db.v0.bak").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

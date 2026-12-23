@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-use crate::{db::Db, files};
+use crate::{db::Db, files, models::SyncRule};
 
 pub struct Ctx {
     pub db: Arc<Db>,
@@ -52,16 +52,19 @@ async fn guard(State(ctx): Ctxs, req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Recordings the API serves: audio files the app downloaded (so they have a stable id).
-fn recordings(ctx: &Ctx) -> Result<(std::path::PathBuf, Vec<files::Item>), Response> {
-    let rule = ctx.db.get_rule().map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &format!("{e:#}")))?;
-    let items = files::library(&ctx.db, &rule, None).into_iter().filter(|i| i.file.audio && i.id.is_some()).collect();
-    Ok((rule.local_path.trim().into(), items))
+/// Recordings the API serves: audio files the app downloaded (so they have an id), from
+/// every rule.
+fn recordings(ctx: &Ctx) -> Result<(Vec<SyncRule>, Vec<files::Item>), Response> {
+    let rules = ctx.db.rules().map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &format!("{e:#}")))?;
+    let items = files::library(&ctx.db, &rules, None).into_iter().filter(|i| i.file.audio && i.id.is_some()).collect();
+    Ok((rules, items))
 }
 
 fn describe(item: &files::Item) -> Value {
     json!({
         "id": item.id,
+        "item_id": item.item_id,
+        "source": { "rule_id": item.rule_id, "rule_name": item.rule_name },
         "title": item.title,
         "title_source": item.title.as_ref().map(|_| if item.title_edited { "user" } else { "ai" }),
         "filename": item.file.name,
@@ -105,10 +108,15 @@ async fn list(State(ctx): Ctxs, Query(query): Query<ListQuery>) -> Response {
     Json(json!({ "recordings": found })).into_response()
 }
 
-/// Find one recording and read the texts that exist for it.
+/// Find one recording and read the texts that exist for it. `id` is the provider's file id
+/// (as in v0.1.7) or the app's own `item_id`, which stays unique when two rules hold the same file.
 fn load(ctx: &Ctx, id: &str) -> Result<(files::Item, Option<String>, Option<String>), Response> {
-    let (root, items) = recordings(ctx)?;
-    let item = items.into_iter().find(|i| i.id.as_deref() == Some(id)).ok_or_else(|| error(StatusCode::NOT_FOUND, "not_found", "해당 ID의 녹음이 없습니다"))?;
+    let (rules, items) = recordings(ctx)?;
+    let item = items
+        .into_iter()
+        .find(|i| i.id.as_deref() == Some(id) || i.item_id.is_some_and(|n| n.to_string() == id))
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "not_found", "해당 ID의 녹음이 없습니다"))?;
+    let root = rules.iter().find(|r| r.id == item.rule_id).map(|r| std::path::PathBuf::from(r.local_path.trim())).unwrap_or_default();
     let read = |has: bool, kind| has.then(|| files::read_text(&root, &item.file.path, kind).ok()).flatten();
     let (transcript, summary) = (read(item.file.transcript, "transcript"), read(item.file.summary, "summary"));
     Ok((item, transcript, summary))
@@ -156,7 +164,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{db::Download, models::SyncRule};
+    use crate::db::Download;
 
     #[tokio::test]
     async fn serves_recordings_only_to_authorized_local_callers() {
@@ -167,9 +175,9 @@ mod tests {
             std::fs::write(root.join(name), body).unwrap();
         }
         let db = Arc::new(Db::open(&dir.join("test.db")).unwrap());
-        db.save_rule(&SyncRule { local_path: root.to_string_lossy().into_owned(), ..Default::default() }).unwrap();
+        let rule = db.save_rule(&SyncRule { name: "회의".into(), local_path: root.to_string_lossy().into_owned(), ..Default::default() }).unwrap();
         for (id, name) in [("idA", "a.m4a"), ("idB", "b.m4a")] {
-            db.record_download("gdrive", id, &Download { md5: None, modified_time: "t".into(), local_path: root.join(name).to_string_lossy().into_owned() }).unwrap();
+            db.record_download(rule, id, &Download { md5: None, modified_time: "t".into(), local_path: root.join(name).to_string_lossy().into_owned() }).unwrap();
         }
         db.set_title_ai(&root.join("a.m4a"), Some("주간 회의")).unwrap();
 
@@ -197,6 +205,10 @@ mod tests {
 
         let a: Value = get("/recordings/idA", "secret").await.unwrap().json().await.unwrap();
         assert_eq!((a["title"].as_str(), a["title_source"].as_str(), a["transcript"].as_str(), a["summary"].as_str()), (Some("주간 회의"), Some("ai"), Some("전사 내용"), Some("**요약**")));
+        assert_eq!(a["source"]["rule_name"], "회의");
+        // The app's own id works as well as the provider's.
+        let by_item: Value = get(&format!("/recordings/{}", a["item_id"]), "secret").await.unwrap().json().await.unwrap();
+        assert_eq!(by_item["id"], "idA");
         assert_eq!(get("/recordings/idA/transcript", "secret").await.unwrap().text().await.unwrap(), "전사 내용");
         assert_eq!(get("/recordings/idA/summary", "secret").await.unwrap().text().await.unwrap(), "**요약**");
         assert_eq!(get("/recordings/idB/transcript", "secret").await.unwrap().status(), 404);

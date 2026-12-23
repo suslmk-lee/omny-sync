@@ -85,7 +85,7 @@ pub fn migrate_sidecars(root: &Path, db: &Db) -> usize {
     for audio in paths.iter().filter(|p| is_audio(p)) {
         let (old_txt, old_md) = legacy_paths(audio);
         for (old, new) in [(old_txt, transcript_path(audio)), (old_md, summary_path(audio))] {
-            let ours = old.is_file() && !new.exists() && !matches!(db.file_id_for(&old), Ok(Some(_)) | Err(_));
+            let ours = old.is_file() && !new.exists() && !matches!(db.item_for(&old), Ok(Some(_)) | Err(_));
             if ours && std::fs::rename(&old, &new).is_ok() {
                 moved += 1;
             }
@@ -99,7 +99,12 @@ pub fn migrate_sidecars(root: &Path, db: &Db) -> usize {
 pub struct Item {
     #[serde(flatten)]
     pub file: LocalFile,
-    /// Remote file id; stable across local renames. Absent for files the app didn't download.
+    /// The rule whose folder the file is in; with `path` it identifies the file to the app.
+    pub rule_id: i64,
+    pub rule_name: String,
+    /// App-internal id of the download; unique across rules. Absent for files the app didn't download.
+    pub item_id: Option<i64>,
+    /// The file's id at its storage provider; stable across local renames.
     pub id: Option<String>,
     pub title: Option<String>,
     pub title_ai: Option<String>,
@@ -109,35 +114,44 @@ pub struct Item {
     pub error: Option<String>,
 }
 
-/// The synced folder as the UI and the API see it. `working` is the recording being
-/// transcribed right now, if any.
-pub fn library(db: &Db, rule: &SyncRule, working: Option<&Path>) -> Vec<Item> {
-    let root = Path::new(rule.local_path.trim());
-    list(root)
-        .into_iter()
-        .map(|file| {
-            let abs = root.join(&file.path);
-            let rec = db.recording(&abs).unwrap_or_default();
-            let status = if working == Some(abs.as_path()) {
-                Some("processing")
-            } else if job_for(&abs, rule, db).is_none() {
-                None
-            } else if rec.error.is_some() {
-                Some("failed")
-            } else {
-                Some("pending")
-            };
-            Item {
-                id: db.file_id_for(&abs).ok().flatten(),
-                title: rec.title().map(str::to_owned),
-                title_edited: rec.title_user.is_some(),
-                title_ai: rec.title_ai,
-                error: rec.error.filter(|_| status == Some("failed")),
-                status,
-                file,
-            }
+/// Every rule's folder as the UI and the API see it, newest first. `working` is the
+/// recording being transcribed right now, if any.
+pub fn library(db: &Db, rules: &[SyncRule], working: Option<&Path>) -> Vec<Item> {
+    let mut items: Vec<Item> = rules
+        .iter()
+        .filter(|rule| !rule.local_path.trim().is_empty())
+        .flat_map(|rule| {
+            let root = Path::new(rule.local_path.trim());
+            list(root).into_iter().map(move |file| {
+                let abs = root.join(&file.path);
+                let rec = db.recording(&abs).unwrap_or_default();
+                let status = if working == Some(abs.as_path()) {
+                    Some("processing")
+                } else if job_for(&abs, rule, db).is_none() {
+                    None
+                } else if rec.error.is_some() {
+                    Some("failed")
+                } else {
+                    Some("pending")
+                };
+                let item = db.item_for(&abs).ok().flatten();
+                Item {
+                    rule_id: rule.id,
+                    rule_name: rule.display_name(),
+                    item_id: item.as_ref().map(|i| i.id),
+                    id: item.map(|i| i.remote_id),
+                    title: rec.title().map(str::to_owned),
+                    title_edited: rec.title_user.is_some(),
+                    title_ai: rec.title_ai,
+                    error: rec.error.filter(|_| status == Some("failed")),
+                    status,
+                    file,
+                }
+            })
         })
-        .collect()
+        .collect();
+    items.sort_by(|a, b| b.file.modified.cmp(&a.file.modified).then_with(|| a.file.path.cmp(&b.file.path)));
+    items
 }
 
 /// Turn a path the UI sent into a real one, refusing anything that escapes `root`.
@@ -204,7 +218,7 @@ mod tests {
         }
         let db = Db::open(&root.join(".test.db")).unwrap();
         // b.txt is a real document downloaded from the cloud.
-        db.record_download("gdrive", "idB", &Download { md5: None, modified_time: "t".into(), local_path: root.join("b.txt").to_string_lossy().into_owned() }).unwrap();
+        db.record_download(1, "idB", &Download { md5: None, modified_time: "t".into(), local_path: root.join("b.txt").to_string_lossy().into_owned() }).unwrap();
 
         assert_eq!(migrate_sidecars(&root, &db), 3); // a.txt, a.summary.md, c.txt (to one of the two c's)
         let has = |n: &str| root.join(n).exists();

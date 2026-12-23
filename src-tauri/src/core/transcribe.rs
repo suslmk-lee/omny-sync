@@ -139,6 +139,38 @@ fn json_str(json: &str, pointer: &str) -> Result<String> {
 
 const SHORT: Duration = Duration::from_secs(120);
 
+/// Whether transcription can run right now, in terms the UI can show.
+#[derive(serde::Serialize)]
+pub struct EngineStatus {
+    /// The CLI is installed.
+    pub installed: bool,
+    /// Signed in and the session works.
+    pub signed_in: bool,
+    pub account: Option<String>,
+    /// What is wrong, if anything.
+    pub problem: Option<String>,
+}
+
+pub async fn diagnose() -> EngineStatus {
+    let Some(cli) = find_cli() else {
+        return EngineStatus { installed: false, signed_in: false, account: None, problem: Some("notebooklm CLI가 설치되어 있지 않습니다".into()) };
+    };
+    // The CLI reports a failed check in its JSON, with a non-zero exit code or without.
+    let out = Command::new(&cli).args(["auth", "check", "--test", "--json"]).stdin(Stdio::null()).kill_on_drop(true).output();
+    let json: Option<Value> = match tokio::time::timeout(SHORT, out).await {
+        Ok(Ok(out)) => serde_json::from_slice(&out.stdout).ok(),
+        _ => None,
+    };
+    match json {
+        Some(v) => {
+            let signed_in = v["status"] == "ok";
+            let problem = (!signed_in).then(|| "NotebookLM 로그인이 만료되었거나 없습니다. 터미널에서 notebooklm login 을 실행해 주세요.".to_owned());
+            EngineStatus { installed: true, signed_in, account: v["account"]["email"].as_str().map(str::to_owned), problem }
+        }
+        None => EngineStatus { installed: true, signed_in: false, account: None, problem: Some("notebooklm CLI가 응답하지 않습니다".into()) },
+    }
+}
+
 impl Transcriber {
     /// Locate the CLI and the notebook used as a scratch space (created on first use).
     pub async fn connect() -> Result<Self> {

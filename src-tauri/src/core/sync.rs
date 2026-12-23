@@ -95,7 +95,9 @@ fn needs_download(prev: Option<&Download>, file: &FileMetadata, dest: &Path) -> 
     }
 }
 
-pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: &SyncRule, emit: &(dyn Fn(Event) + Send + Sync)) -> Result<Summary> {
+/// Bring one rule's local folder up to date, then run the NotebookLM work it calls for.
+/// `prompt` is the app-wide summary instruction.
+pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: &str, emit: &(dyn Fn(Event) + Send + Sync)) -> Result<Summary> {
     if rule.folder_id.trim().is_empty() || rule.local_path.trim().is_empty() {
         bail!("대상 폴더 ID와 로컬 저장 경로를 먼저 설정해 주세요");
     }
@@ -115,7 +117,7 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
     for (i, (file, rel)) in files.iter().zip(&paths).enumerate() {
         emit(Event::Progress { current: i + 1, total, name: &file.name });
         let dest = root.join(rel);
-        if !needs_download(db.get_download(source_type, &file.id)?.as_ref(), file, &dest) {
+        if !needs_download(db.get_download(rule.id, &file.id)?.as_ref(), file, &dest) {
             sum.skipped += 1;
             jobs.extend(job_for(&dest, rule, db));
             continue;
@@ -130,7 +132,7 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
             conn.download_file(file, &tmp).await?;
             tokio::fs::rename(&tmp, &dest).await?;
             db.record_download(
-                source_type,
+                rule.id,
                 &file.id,
                 &Download { md5: file.md5.clone(), modified_time: file.modified_time.clone(), local_path: dest.to_string_lossy().into_owned() },
             )
@@ -156,7 +158,7 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
     }
 
     // NotebookLM work comes after all downloads, so it never delays getting the files.
-    run_jobs(db, rule, &jobs, emit, &mut sum).await;
+    run_jobs(db, rule, prompt, &jobs, emit, &mut sum).await;
     Ok(sum)
 }
 
@@ -170,7 +172,7 @@ async fn discard(db: &Db, audio: &Path) {
 
 /// Transcribe, summarize and title `jobs` one at a time. Failures are counted in
 /// `sum.failed` (which makes the scheduler come back) and remembered per recording.
-pub async fn run_jobs(db: &Db, rule: &SyncRule, jobs: &[Job], emit: &(dyn Fn(Event) + Send + Sync), sum: &mut Summary) {
+pub async fn run_jobs(db: &Db, rule: &SyncRule, prompt: &str, jobs: &[Job], emit: &(dyn Fn(Event) + Send + Sync), sum: &mut Summary) {
     if jobs.is_empty() {
         return;
     }
@@ -188,7 +190,7 @@ pub async fn run_jobs(db: &Db, rule: &SyncRule, jobs: &[Job], emit: &(dyn Fn(Eve
         }
     };
     let root = Path::new(rule.local_path.trim());
-    let prompt = match rule.summary_prompt.trim() {
+    let prompt = match prompt.trim() {
         "" => crate::models::DEFAULT_SUMMARY_PROMPT,
         p => p,
     };

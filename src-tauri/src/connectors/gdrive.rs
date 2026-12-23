@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use tokio::{
     sync::Mutex,
 };
 
-use super::StorageConnector;
+use super::{AccountInfo, StorageConnector};
 use crate::models::{ExportFormat, FileFilter, FileMetadata};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -25,7 +25,7 @@ const API: &str = "https://www.googleapis.com/drive/v3";
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
-/// Everything secret lives in one OS-keychain entry as JSON.
+/// Everything secret about one account lives in one OS-keychain entry as JSON.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Credentials {
     pub client_id: String,
@@ -35,17 +35,20 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    fn entry() -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new("omni-sync", "gdrive")?)
+    fn entry(account: i64) -> Result<keyring::Entry> {
+        // Account 1 keeps the entry name used before accounts existed, so upgrading
+        // doesn't sign anyone out.
+        let user = if account == 1 { "gdrive".to_owned() } else { format!("account:{account}") };
+        Ok(keyring::Entry::new("omni-sync", &user)?)
     }
-    pub fn load() -> Option<Self> {
-        serde_json::from_str(&Self::entry().ok()?.get_password().ok()?).ok()
+    pub fn load(account: i64) -> Option<Self> {
+        serde_json::from_str(&Self::entry(account).ok()?.get_password().ok()?).ok()
     }
-    pub fn save(&self) -> Result<()> {
-        Ok(Self::entry()?.set_password(&serde_json::to_string(self)?)?)
+    pub fn save(&self, account: i64) -> Result<()> {
+        Ok(Self::entry(account)?.set_password(&serde_json::to_string(self)?)?)
     }
-    pub fn clear() -> Result<()> {
-        match Self::entry()?.delete_credential() {
+    pub fn clear(account: i64) -> Result<()> {
+        match Self::entry(account)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -119,11 +122,12 @@ struct Watch {
     page_token: String,
 }
 
-#[derive(Default)]
 pub struct GDrive {
+    account: i64,
     http: reqwest::Client,
-    /// Kept in memory only: after a restart the first scheduled run is a full listing.
-    watch: Mutex<Option<Watch>>,
+    /// One change-feed position per synced folder. Kept in memory only: after a restart the
+    /// first scheduled run of each rule is a full listing.
+    watch: Mutex<Vec<Watch>>,
     /// Cached access token and when it stops being usable.
     token: Mutex<Option<(String, Instant)>>,
 }
@@ -161,6 +165,10 @@ fn export_target(mime: &str, format: ExportFormat) -> Option<(&'static str, &'st
 }
 
 impl GDrive {
+    pub fn new(account: i64) -> Self {
+        Self { account, http: Default::default(), watch: Default::default(), token: Default::default() }
+    }
+
     async fn request_token(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
         let resp = check(self.http.post(TOKEN_URL).form(form).send().await?).await?;
         let tok: TokenResponse = resp.json().await?;
@@ -175,7 +183,7 @@ impl GDrive {
                 return Ok(tok.clone());
             }
         }
-        let creds = Credentials::load().context("Google 계정이 연결되지 않았습니다")?;
+        let creds = Credentials::load(self.account).context("Google 계정이 연결되지 않았습니다")?;
         let refresh = creds.refresh_token.context("Google 계정이 연결되지 않았습니다")?;
         let tok = self
             .request_token(&[
@@ -220,9 +228,30 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
 
 #[async_trait]
 impl StorageConnector for GDrive {
+    fn info(&self) -> AccountInfo {
+        match Credentials::load(self.account) {
+            Some(c) => AccountInfo { connected: c.refresh_token.is_some(), identity: c.email, configured: true },
+            None => AccountInfo::default(),
+        }
+    }
+
+    fn configure(&self, fields: &HashMap<String, String>) -> Result<()> {
+        let get = |key| fields.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+        match (get("client_id"), get("client_secret")) {
+            (Some(id), Some(secret)) => Credentials { client_id: id.into(), client_secret: secret.into(), ..Default::default() }.save(self.account),
+            (None, None) if Credentials::load(self.account).is_some() => Ok(()),
+            // A second Google account can sign in through the OAuth client of the first.
+            (None, None) => match Credentials::load(1).filter(|_| self.account != 1) {
+                Some(first) => Credentials { client_id: first.client_id, client_secret: first.client_secret, ..Default::default() }.save(self.account),
+                None => bail!("OAuth 클라이언트 ID와 Secret을 입력해 주세요"),
+            },
+            _ => bail!("OAuth 클라이언트 ID와 Secret을 둘 다 입력해 주세요"),
+        }
+    }
+
     /// OAuth2 authorization-code flow for installed apps: loopback redirect + PKCE + state.
     async fn authenticate(&self) -> Result<()> {
-        let mut creds = Credentials::load().context("OAuth 클라이언트 ID/Secret을 먼저 입력해 주세요")?;
+        let mut creds = Credentials::load(self.account).context("OAuth 클라이언트 ID/Secret을 먼저 입력해 주세요")?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
@@ -270,12 +299,13 @@ impl StorageConnector for GDrive {
         let about = self.http.get(format!("{API}/about?fields=user(emailAddress)")).bearer_auth(&tok.access_token).send().await?;
         creds.email = check(about).await?.json::<About>().await.ok().and_then(|a| a.user.email_address);
 
-        creds.save()
+        creds.save(self.account)
     }
 
     async fn sign_out(&self) -> Result<()> {
         *self.token.lock().await = None;
-        Credentials::clear()
+        self.watch.lock().await.clear();
+        Credentials::clear(self.account)
     }
 
     async fn list_files(&self, folder_id: &str, filter: &FileFilter) -> Result<Vec<FileMetadata>> {
@@ -347,13 +377,15 @@ impl StorageConnector for GDrive {
                 }
             }
         }
-        *self.watch.lock().await = Some(Watch { root, folders, page_token });
+        let mut watches = self.watch.lock().await;
+        watches.retain(|w| w.root != root);
+        watches.push(Watch { root, folders, page_token });
         Ok(out)
     }
 
     async fn has_changes(&self, folder_id: &str) -> Result<bool> {
         let mut guard = self.watch.lock().await;
-        let Some(watch) = guard.as_mut().filter(|w| w.root == parse_folder_id(folder_id)) else { return Ok(true) };
+        let Some(watch) = guard.iter_mut().find(|w| w.root == parse_folder_id(folder_id)) else { return Ok(true) };
         let mut relevant = false;
         loop {
             let req = self.http.get(format!("{API}/changes")).bearer_auth(self.access_token().await?).query(&[
