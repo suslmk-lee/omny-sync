@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import Api from "./Api";
 import Files from "./Files";
 import { useUpdater } from "./Updater";
 import { btn, btnGhost, card as cardBase, input } from "./ui";
@@ -44,7 +45,7 @@ export default function App() {
   const [logs, setLogs] = useState<Log[]>([]);
   const [error, setError] = useState("");
   const logBox = useRef<HTMLDivElement>(null);
-  const [tab, setTab] = useState<"settings" | "files">("settings");
+  const [tab, setTab] = useState<"settings" | "files" | "api">("settings");
   const [stamp, setStamp] = useState(0); // bumped when the synced folder may have changed
   const updater = useUpdater();
 
@@ -64,6 +65,7 @@ export default function App() {
         setLogs((l) => [...l.slice(-499), { ...e.payload, time: new Date().toLocaleTimeString() }]),
       ),
       listen<Progress>("sync-progress", (e) => setProgress(e.payload)),
+      listen("files-changed", () => setStamp((n) => n + 1)),
       listen<boolean>("sync-state", (e) => {
         setSyncing(e.payload);
         if (!e.payload) {
@@ -97,7 +99,7 @@ export default function App() {
         <h1 className="text-lg font-semibold">OmniSync</h1>
         {updater.chip}
         <nav role="tablist" className="ml-2 flex gap-1 rounded-md bg-slate-200/70 p-1">
-          {(["settings", "files"] as const).map((t) => (
+          {(["settings", "files", "api"] as const).map((t) => (
             <button
               key={t}
               role="tab"
@@ -105,11 +107,11 @@ export default function App() {
               className={`rounded px-3 py-1 text-sm ${tab === t ? "bg-white font-medium shadow-sm" : "text-slate-600 hover:text-slate-900"}`}
               onClick={() => (setTab(t), t === "files" && setStamp((n) => n + 1))}
             >
-              {t === "settings" ? "설정" : "파일"}
+              {{ settings: "설정", files: "파일", api: "연동" }[t]}
             </button>
           ))}
         </nav>
-        {progress && tab === "files" && (
+        {progress && tab !== "settings" && (
           <span className="truncate text-xs text-slate-500">{progress.current}/{progress.total} :: {progress.name}</span>
         )}
         <button className={btn + " ml-auto"} disabled={syncing || dirty || !status.connected} onClick={() => call("sync_now")}>
@@ -120,7 +122,7 @@ export default function App() {
       {updater.panel}
       {error && <p role="alert" className="shrink-0 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
-      {tab === "files" ? <Files stamp={stamp} /> : <>
+      {tab === "files" ? <Files stamp={stamp} syncing={syncing} /> : tab === "api" ? <Api /> : <>
       <section className={card}>
         <h2 className="mb-3 text-sm font-semibold">Google Drive 계정</h2>
         {status.connected ? (

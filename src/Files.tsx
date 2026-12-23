@@ -1,13 +1,31 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { btnGhost, card, input } from "./ui";
+import { btn, btnGhost, card, input } from "./ui";
 
-type LocalFile = { path: string; name: string; size: number; modified: number; audio: boolean; transcript: boolean; summary: boolean };
+type Item = {
+  path: string;
+  name: string;
+  size: number;
+  modified: number;
+  audio: boolean;
+  transcript: boolean;
+  summary: boolean;
+  id: string | null;
+  title: string | null;
+  title_ai: string | null;
+  title_edited: boolean;
+  status: "processing" | "failed" | "pending" | null;
+  error: string | null;
+};
 type View = "transcript" | "summary";
 
 const size = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
-const when = (secs: number) => new Date(secs * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
-const isText = (f: LocalFile) => /\.(txt|md)$/i.test(f.name);
+const when = (secs: number) => {
+  const d = new Date(secs * 1000);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+const isText = (f: Item) => /\.(txt|md)$/i.test(f.name);
+const small = "h-7 shrink-0 rounded border border-slate-300 bg-white px-2 text-xs hover:bg-slate-100 disabled:opacity-50";
 
 /** Just enough Markdown for NotebookLM's answers: headings, bullets, and bold. */
 function Markdown({ text }: { text: string }) {
@@ -32,30 +50,60 @@ function Markdown({ text }: { text: string }) {
   );
 }
 
-function Badge({ on, children }: { on: boolean; children: React.ReactNode }) {
-  return on ? <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">{children}</span> : null;
+const chip = "shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium";
+
+function Status({ status }: { status: Item["status"] }) {
+  if (status === "processing") return <span className={chip + " animate-pulse bg-blue-600 text-white"}>처리 중</span>;
+  if (status === "failed") return <span className={chip + " bg-red-100 text-red-700"}>실패</span>;
+  if (status === "pending") return <span className={chip + " bg-slate-200 text-slate-600"}>대기</span>;
+  return null;
+}
+
+/** A button that asks for a second click before doing something that replaces existing work. */
+function Confirm({ label, disabled, onConfirm }: { label: string; disabled: boolean; onConfirm: () => void }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 4000);
+    return () => clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      className={small + (armed ? " !border-red-300 !bg-red-50 text-red-700" : "")}
+      disabled={disabled}
+      onClick={() => (armed ? (setArmed(false), onConfirm()) : setArmed(true))}
+    >
+      {armed ? "한 번 더 누르면 실행" : label}
+    </button>
+  );
 }
 
 /** Browser for the synced folder; `stamp` changes whenever the list should be re-read. */
-export default function Files({ stamp }: { stamp: number }) {
-  const [files, setFiles] = useState<LocalFile[] | null>(null);
+export default function Files({ stamp, syncing }: { stamp: number; syncing: boolean }) {
+  const [files, setFiles] = useState<Item[] | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [view, setView] = useState<View>("transcript");
+  const [view, setView] = useState<View>("summary");
   const [text, setText] = useState<string | null>(null); // null = loading
   const [copied, setCopied] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null); // title being edited
+  const [local, setLocal] = useState(0); // re-read after an edit made here
+  const list = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
-    invoke<LocalFile[]>("list_local_files").then(
+    invoke<Item[]>("list_local_files").then(
       (f) => (setFiles(f), setError("")),
       (e) => (setFiles([]), setError(String(e))),
     );
-  }, [stamp]);
+  }, [stamp, local]);
 
   const file = files?.find((f) => f.path === selected) ?? null;
   // What can be shown for this file, and under which reader kind.
   const kind = !file ? null : file.audio ? (view === "summary" ? file.summary && "summary" : file.transcript && "transcript") : isText(file) && "self";
+  // Re-read the text when the file's results change, not on every list refresh.
+  const version = file ? `${file.path}|${kind}|${file.transcript}|${file.summary}|${file.status}` : "";
 
   useEffect(() => {
     setCopied(false);
@@ -67,15 +115,33 @@ export default function Files({ stamp }: { stamp: number }) {
       (e) => !stale && setText(`불러오지 못했습니다: ${e}`),
     );
     return () => void (stale = true);
-  }, [file?.path, kind, stamp]);
+  }, [version]);
 
-  const pick = (f: LocalFile) => {
+  const q = query.trim().toLowerCase();
+  const shown = files?.filter((f) => !q || f.path.toLowerCase().includes(q) || f.title?.toLowerCase().includes(q)) ?? [];
+
+  const pick = (f: Item) => {
     setSelected(f.path);
+    setDraft(null);
+    setNotice("");
     // Open on the summary when there is one: that is what people want to read first.
-    setView(f.summary ? "summary" : "transcript");
+    setView(f.summary || !f.transcript ? "summary" : "transcript");
   };
+  const move = (e: React.KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const i = shown.findIndex((f) => f.path === selected);
+    const next = shown[Math.min(shown.length - 1, Math.max(0, i + (e.key === "ArrowDown" ? 1 : -1)))];
+    if (!next) return;
+    pick(next);
+    list.current?.querySelector(`[data-path="${CSS.escape(next.path)}"]`)?.scrollIntoView({ block: "nearest" });
+  };
+  const run = (cmd: string, args: Record<string, unknown>) =>
+    invoke(cmd, args).then(() => setNotice(""), (e) => setNotice(String(e))).then(() => setLocal((n) => n + 1));
+  const saveTitle = (title: string) => file && run("set_title", { path: file.path, title }).then(() => setDraft(null));
+  const reprocess = (what: "transcript" | "summary" | "retry") => file && run("reprocess_file", { path: file.path, what });
   const copy = () => navigator.clipboard.writeText(text ?? "").then(() => setCopied(true));
-  const shown = files?.filter((f) => f.path.toLowerCase().includes(query.trim().toLowerCase())) ?? [];
+
   const tab = (v: View, label: string, has: boolean) => (
     <button
       role="tab"
@@ -88,33 +154,38 @@ export default function Files({ stamp }: { stamp: number }) {
   );
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[18rem_1fr] gap-3">
+    <div className="grid min-h-0 flex-1 grid-cols-[19rem_1fr] gap-3">
       <section className={card + " flex min-h-0 flex-col !p-0"}>
         <div className="border-b border-slate-200 p-2">
-          <input className={input} type="search" placeholder="파일 이름 검색" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input className={input} type="search" placeholder="제목 · 파일 이름 검색" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
-        <ul className="min-h-0 flex-1 overflow-y-auto">
+        <ul ref={list} className="min-h-0 flex-1 overflow-y-auto focus:outline-none" tabIndex={0} onKeyDown={move} aria-label="동기화된 파일">
           {shown.map((f) => (
-            <li key={f.path}>
+            <li key={f.path} data-path={f.path}>
               <button
+                tabIndex={-1}
                 className={`block w-full border-b border-slate-100 px-3 py-2 text-left hover:bg-slate-50 ${f.path === selected ? "bg-blue-50 hover:bg-blue-50" : ""}`}
                 onClick={() => pick(f)}
               >
-                <span className="block truncate text-sm" title={f.path}>{f.name}</span>
-                <span className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
-                  {when(f.modified)} · {size(f.size)}
-                  <Badge on={f.transcript}>전사</Badge>
-                  <Badge on={f.summary}>요약</Badge>
+                <span className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium" title={f.title ?? f.name}>{f.title ?? f.name}</span>
+                  <Status status={f.status} />
+                </span>
+                {f.title && <span className="mt-0.5 block truncate text-xs text-slate-500" title={f.path}>{f.name}</span>}
+                <span className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
+                  <span className="min-w-0 flex-1 truncate">{when(f.modified)} · {size(f.size)}</span>
+                  {f.transcript && <span className={chip + " bg-blue-100 text-blue-700"}>전사</span>}
+                  {f.summary && <span className={chip + " bg-blue-100 text-blue-700"}>요약</span>}
                 </span>
               </button>
             </li>
           ))}
           {files && shown.length === 0 && (
-            <li className="p-4 text-sm text-slate-500">{error || (query ? "검색 결과가 없습니다." : "동기화된 파일이 없습니다.")}</li>
+            <li className="p-4 text-sm text-slate-500">{error || (query ? "검색 결과가 없습니다." : "동기화된 파일이 없습니다. '지금 동기화'를 눌러 받아 보세요.")}</li>
           )}
           {!files && <li className="p-4 text-sm text-slate-500">불러오는 중…</li>}
         </ul>
-        <p className="border-t border-slate-200 px-3 py-1.5 text-xs text-slate-500">{files ? `${shown.length}개` : ""}</p>
+        <p className="border-t border-slate-200 px-3 py-1.5 text-xs text-slate-500">{files ? `${shown.length}개 · ↑↓ 키로 이동` : ""}</p>
       </section>
 
       <section className={card + " flex min-h-0 flex-col"}>
@@ -123,19 +194,69 @@ export default function Files({ stamp }: { stamp: number }) {
         ) : (
           <>
             <div className="mb-3 flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className="truncate text-sm font-semibold" title={file.path}>{file.name}</h2>
-                <p className="text-xs text-slate-500">{file.path.includes("/") ? `${file.path.slice(0, file.path.lastIndexOf("/"))} · ` : ""}{when(file.modified)} · {size(file.size)}</p>
+              <div className="min-w-0 flex-1">
+                {draft !== null ? (
+                  <form className="flex gap-2" onSubmit={(e) => (e.preventDefault(), saveTitle(draft))}>
+                    <input
+                      autoFocus
+                      className={input}
+                      maxLength={120}
+                      placeholder="제목 (비우면 AI 제목으로 되돌립니다)"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => e.key === "Escape" && setDraft(null)}
+                    />
+                    <button className={btn} type="submit">저장</button>
+                    <button className={btnGhost} type="button" onClick={() => setDraft(null)}>취소</button>
+                  </form>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <h2 className="truncate text-base font-semibold" title={file.title ?? file.name}>{file.title ?? file.name}</h2>
+                    {file.audio && (
+                      <button className={small} onClick={() => setDraft(file.title ?? "")}>제목 수정</button>
+                    )}
+                    {file.title_edited && file.title_ai && (
+                      <button className="shrink-0 text-xs text-blue-700 hover:underline" title={file.title_ai} onClick={() => saveTitle("")}>AI 제목으로</button>
+                    )}
+                  </div>
+                )}
+                <p className="mt-0.5 truncate text-xs text-slate-500" title={file.path}>
+                  {file.path} · {when(file.modified)} · {size(file.size)}
+                </p>
               </div>
-              <div className="flex gap-2">
-                {kind && text && <button className={btnGhost} onClick={copy}>{copied ? "복사됨" : "복사"}</button>}
-                <button className={btnGhost} onClick={() => invoke("reveal_local_file", { path: file.path })}>Finder에서 보기</button>
-              </div>
+              {draft === null && (
+                <div className="flex shrink-0 gap-2">
+                  {kind && text && <button className={btnGhost} onClick={copy}>{copied ? "복사됨" : "복사"}</button>}
+                  <button className={btnGhost} onClick={() => invoke("reveal_local_file", { path: file.path })}>Finder에서 보기</button>
+                </div>
+              )}
             </div>
+
+            {notice && <p role="alert" className="mb-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{notice}</p>}
+            {file.status === "processing" && (
+              <p className="mb-3 animate-pulse rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">NotebookLM에서 처리하는 중입니다…</p>
+            )}
+            {file.status === "failed" && (
+              <div className="mb-3 flex items-center justify-between gap-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+                <span className="min-w-0 break-words">처리하지 못했습니다. {file.error}</span>
+                <button className={small} disabled={syncing} onClick={() => reprocess("retry")}>다시 시도</button>
+              </div>
+            )}
+            {file.status === "pending" && (
+              <div className="mb-3 flex items-center justify-between gap-3 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
+                <span>아직 만들지 않은 항목이 있습니다. 다음 동기화 때 만들어집니다.</span>
+                <button className={small} disabled={syncing} onClick={() => reprocess("retry")}>지금 만들기</button>
+              </div>
+            )}
+
             {file.audio && (
-              <div role="tablist" className="mb-3 flex w-fit gap-1 rounded-md bg-slate-100 p-1">
-                {tab("summary", "요약", file.summary)}
-                {tab("transcript", "전사", file.transcript)}
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div role="tablist" className="flex w-fit gap-1 rounded-md bg-slate-100 p-1">
+                  {tab("summary", "요약", file.summary)}
+                  {tab("transcript", "전사", file.transcript)}
+                </div>
+                {view === "summary" && file.summary && <Confirm label="요약 다시 만들기" disabled={syncing} onConfirm={() => reprocess("summary")} />}
+                {view === "transcript" && file.transcript && <Confirm label="다시 전사" disabled={syncing} onConfirm={() => reprocess("transcript")} />}
               </div>
             )}
             <div className="min-h-0 flex-1 overflow-y-auto rounded bg-slate-50 p-3 text-sm leading-relaxed text-slate-800">
@@ -144,8 +265,8 @@ export default function Files({ stamp }: { stamp: number }) {
                   {!file.audio
                     ? "이 형식은 미리 볼 수 없습니다. Finder에서 열어 주세요."
                     : view === "summary"
-                      ? "요약이 아직 없습니다. 설정에서 '요약 생성'을 켜고 동기화하면 만들어집니다."
-                      : "전사문이 아직 없습니다. 설정에서 '음성 자동 전사'를 켜고 동기화하면 만들어집니다."}
+                      ? "요약이 아직 없습니다. 설정에서 '요약 생성'을 켜면 만들어집니다."
+                      : "전사문이 아직 없습니다. 설정에서 '음성 자동 전사'를 켜면 만들어집니다."}
                 </p>
               ) : text === null ? (
                 <p className="text-slate-500">불러오는 중…</p>
