@@ -1,3 +1,4 @@
+mod api;
 mod connectors;
 mod core;
 mod db;
@@ -25,7 +26,13 @@ use crate::core::sync::{self, Event, Summary};
 use models::SyncRule;
 
 struct AppState {
-    db: db::Db,
+    db: Arc<db::Db>,
+    /// The recording NotebookLM is working on right now.
+    working: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Stops the local API server when sent (or dropped).
+    api_stop: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Why the API server is not running although it is switched on.
+    api_error: std::sync::Mutex<Option<String>>,
     connectors: HashMap<&'static str, Arc<dyn StorageConnector>>,
     syncing: AtomicBool,
     /// The newer release found by the last check, kept so "install" needs no second lookup.
@@ -108,36 +115,192 @@ async fn sync_now(app: AppHandle) -> Result<Summary, String> {
     run_sync(&app).await
 }
 
-async fn run_sync(app: &AppHandle) -> Result<Summary, String> {
+/// Forward engine events to the window.
+fn forward(app: &AppHandle, event: Event) {
+    match event {
+        Event::Info(m) => log(app, "info", m),
+        Event::Error(m) => log(app, "error", m),
+        Event::Progress { current, total, name } => {
+            let _ = app.emit("sync-progress", serde_json::json!({ "current": current, "total": total, "name": name }));
+        }
+        Event::Working(path) => {
+            *app.state::<AppState>().working.lock().unwrap() = path.map(Into::into);
+            let _ = app.emit("files-changed", ());
+        }
+    }
+}
+
+/// Run `work` as the only sync-like activity: downloads and NotebookLM jobs must not overlap.
+async fn exclusive<F>(app: &AppHandle, label: &str, work: F) -> Result<Summary, String>
+where
+    F: std::future::Future<Output = anyhow::Result<Summary>>,
+{
     let state = app.state::<AppState>();
     if state.syncing.swap(true, Ordering::SeqCst) {
-        return Err("이미 동기화가 진행 중입니다".into());
+        return Err("다른 작업이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.".into());
     }
     let _ = app.emit("sync-state", true);
-    log(app, "info", "동기화 시작".into());
-
-    let res = async {
-        let rule = state.db.get_rule()?;
-        let conn = state.connectors.get(rule.source_type.as_str()).ok_or_else(|| anyhow::anyhow!("지원하지 않는 소스: {}", rule.source_type))?;
-        let emit = |e: Event| match e {
-            Event::Info(m) => log(app, "info", m),
-            Event::Error(m) => log(app, "error", m),
-            Event::Progress { current, total, name } => {
-                let _ = app.emit("sync-progress", serde_json::json!({ "current": current, "total": total, "name": name }));
-            }
-        };
-        sync::run(&state.db, &rule.source_type, conn.as_ref(), &rule, &emit).await
-    }
-    .await
-    .map_err(err);
-
+    log(app, "info", format!("{label} 시작"));
+    let res = work.await.map_err(err);
+    *state.working.lock().unwrap() = None;
     state.syncing.store(false, Ordering::SeqCst);
     let _ = app.emit("sync-state", false);
     match &res {
-        Ok(s) => log(app, if s.failed > 0 { "error" } else { "info" }, format!("동기화 완료 :: 다운로드 {} · 건너뜀 {} · 전사 {} · 요약 {} · 실패 {}", s.downloaded, s.skipped, s.transcribed, s.summarized, s.failed)),
-        Err(e) => log(app, "error", format!("동기화 실패 :: {e}")),
+        Ok(s) => log(
+            app,
+            if s.failed > 0 { "error" } else { "info" },
+            format!("{label} 완료 :: 다운로드 {} · 건너뜀 {} · 전사 {} · 요약 {} · 실패 {}", s.downloaded, s.skipped, s.transcribed, s.summarized, s.failed),
+        ),
+        Err(e) => log(app, "error", format!("{label} 실패 :: {e}")),
     }
     res
+}
+
+async fn run_sync(app: &AppHandle) -> Result<Summary, String> {
+    let state = app.state::<AppState>();
+    exclusive(app, "동기화", async {
+        let rule = state.db.get_rule()?;
+        let conn = state.connectors.get(rule.source_type.as_str()).ok_or_else(|| anyhow::anyhow!("지원하지 않는 소스: {}", rule.source_type))?;
+        sync::run(&state.db, &rule.source_type, conn.as_ref(), &rule, &|e| forward(app, e)).await
+    })
+    .await
+}
+
+/// For one recording: redo the transcript (`what` = "transcript"), redo just the summary
+/// ("summary"), or create whatever is still missing ("retry").
+#[tauri::command]
+async fn reprocess_file(app: AppHandle, path: String, what: String) -> Result<Summary, String> {
+    let state = app.state::<AppState>();
+    let rule = state.db.get_rule().map_err(err)?;
+    let audio = files::resolve(&synced_root(&state)?, &path).map_err(err)?;
+    if !rule.transcribe {
+        return Err("설정에서 '음성 자동 전사'를 먼저 켜 주세요.".into());
+    }
+    let label = match what.as_str() {
+        "transcript" => "다시 전사",
+        "summary" => "요약 다시 만들기",
+        _ => "전사 · 요약",
+    };
+    exclusive(&app, label, async {
+        if what != "retry" {
+            sync::discard(&state.db, &audio, what == "transcript").await;
+        }
+        let mut sum = Summary::default();
+        let jobs: Vec<_> = sync::job_for(&audio, &rule, &state.db).into_iter().collect();
+        sync::run_jobs(&state.db, &rule, &jobs, &|e| forward(&app, e), &mut sum).await;
+        Ok(sum)
+    })
+    .await
+}
+
+/// Set the user's own title; empty restores the AI one.
+#[tauri::command]
+fn set_title(state: State<AppState>, path: String, title: String) -> Result<(), String> {
+    let file = files::resolve(&synced_root(&state)?, &path).map_err(err)?;
+    let title: String = title.trim().chars().take(120).collect();
+    state.db.set_title_user(&file, (!title.is_empty()).then_some(title.as_str())).map_err(err)
+}
+
+// ---- Local API -------------------------------------------------------------------------
+
+const DEFAULT_API_PORT: u16 = 47615;
+
+#[derive(Serialize, serde::Deserialize, Clone, Copy)]
+struct ApiSettings {
+    enabled: bool,
+    port: u16,
+}
+
+#[derive(Serialize)]
+struct ApiStatus {
+    enabled: bool,
+    port: u16,
+    running: bool,
+    /// Shown only while the API is switched on.
+    token: Option<String>,
+    error: Option<String>,
+}
+
+fn api_settings(db: &db::Db) -> ApiSettings {
+    db.get_setting("api")
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or(ApiSettings { enabled: false, port: DEFAULT_API_PORT })
+}
+
+/// The API token is a credential, so it lives in the OS keychain like the Google ones.
+fn api_token(renew: bool) -> anyhow::Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let entry = keyring::Entry::new("omni-sync", "api-token")?;
+    if !renew {
+        if let Ok(token) = entry.get_password() {
+            return Ok(token);
+        }
+    }
+    let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    entry.set_password(&token)?;
+    Ok(token)
+}
+
+/// Bring the server in line with the saved settings: stop it, then start it if switched on.
+async fn apply_api(app: &AppHandle) -> ApiStatus {
+    let state = app.state::<AppState>();
+    let settings = api_settings(&state.db);
+    state.api_stop.lock().unwrap().take(); // dropping the sender stops the old server
+    let mut status = ApiStatus { enabled: settings.enabled, port: settings.port, running: false, token: None, error: None };
+    if settings.enabled {
+        let started: anyhow::Result<String> = async {
+            let token = api_token(false)?;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", settings.port))
+                .await
+                .map_err(|e| anyhow::anyhow!("포트 {}를 열 수 없습니다 ({e}). 다른 포트를 지정해 주세요.", settings.port))?;
+            let ctx = Arc::new(api::Ctx { db: state.db.clone(), token: token.clone(), version: app.package_info().version.to_string() });
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            tauri::async_runtime::spawn(async move {
+                let _ = axum::serve(listener, api::router(ctx)).with_graceful_shutdown(async { let _ = stopped.await; }).await;
+            });
+            *state.api_stop.lock().unwrap() = Some(stop);
+            Ok(token)
+        }
+        .await;
+        match started {
+            Ok(token) => (status.running, status.token) = (true, Some(token)),
+            Err(e) => status.error = Some(format!("{e:#}")),
+        }
+    }
+    *state.api_error.lock().unwrap() = status.error.clone();
+    status
+}
+
+#[tauri::command]
+fn get_api(state: State<AppState>) -> ApiStatus {
+    let settings = api_settings(&state.db);
+    let running = state.api_stop.lock().unwrap().is_some();
+    ApiStatus {
+        enabled: settings.enabled,
+        port: settings.port,
+        running,
+        token: running.then(|| api_token(false).ok()).flatten(),
+        error: state.api_error.lock().unwrap().clone(),
+    }
+}
+
+#[tauri::command]
+async fn set_api(app: AppHandle, enabled: bool, port: u16) -> Result<ApiStatus, String> {
+    if port < 1024 {
+        return Err("포트는 1024 이상이어야 합니다".into());
+    }
+    let json = serde_json::to_string(&ApiSettings { enabled, port }).map_err(err)?;
+    app.state::<AppState>().db.set_setting("api", &json).map_err(err)?;
+    Ok(apply_api(&app).await)
+}
+
+/// Replace the token; every client using the old one stops working.
+#[tauri::command]
+async fn renew_api_token(app: AppHandle) -> Result<ApiStatus, String> {
+    api_token(true).map_err(err)?;
+    Ok(apply_api(&app).await)
 }
 
 /// Ask the release feed whether a newer version exists and remember the answer.
@@ -205,9 +368,11 @@ fn synced_root(state: &AppState) -> Result<std::path::PathBuf, String> {
 }
 
 #[tauri::command]
-async fn list_local_files(state: State<'_, AppState>) -> Result<Vec<files::LocalFile>, String> {
-    let root = synced_root(&state)?;
-    tauri::async_runtime::spawn_blocking(move || files::list(&root)).await.map_err(err)
+async fn list_local_files(state: State<'_, AppState>) -> Result<Vec<files::Item>, String> {
+    synced_root(&state)?;
+    let rule = state.db.get_rule().map_err(err)?;
+    let (db, working) = (state.db.clone(), state.working.lock().unwrap().clone());
+    tauri::async_runtime::spawn_blocking(move || files::library(&db, &rule, working.as_deref())).await.map_err(err)
 }
 
 /// `kind`: "transcript", "summary", or "self" for a plain text file.
@@ -242,7 +407,10 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let update_item = MenuItem::with_id(app, "update", "업데이트 확인…", true, None::<&str>)?;
             app.manage(AppState {
-                db: db::Db::open(&dir.join("omni-sync.db"))?,
+                db: Arc::new(db::Db::open(&dir.join("omni-sync.db"))?),
+                working: Default::default(),
+                api_stop: Default::default(),
+                api_error: Default::default(),
                 connectors: connectors::registry(),
                 syncing: AtomicBool::new(false),
                 update: Default::default(),
@@ -284,6 +452,13 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(e) = apply_api(&handle).await.error {
+                    log(&handle, "error", format!("API 서버 시작 실패 :: {e}"));
+                }
+            });
 
             // Scheduler: once the rule's interval has elapsed, ask the connector whether anything
             // changed and only then run a sync.
@@ -342,6 +517,11 @@ pub fn run() {
             check_update,
             install_update,
             list_local_files,
+            reprocess_file,
+            set_title,
+            get_api,
+            set_api,
+            renew_api_token,
             read_local_text,
             reveal_local_file
         ])

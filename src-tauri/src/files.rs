@@ -9,7 +9,14 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::core::transcribe::{is_audio, summary_path, transcript_path};
+use crate::{
+    core::{
+        sync::job_for,
+        transcribe::{is_audio, summary_path, transcript_path},
+    },
+    db::Db,
+    models::SyncRule,
+};
 
 #[derive(Serialize)]
 pub struct LocalFile {
@@ -66,6 +73,52 @@ pub fn list(root: &Path) -> Vec<LocalFile> {
         .collect();
     files.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
     files
+}
+
+/// A listed file plus what the app knows about it: API id, title, and processing state.
+#[derive(Serialize)]
+pub struct Item {
+    #[serde(flatten)]
+    pub file: LocalFile,
+    /// Remote file id; stable across local renames. Absent for files the app didn't download.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub title_ai: Option<String>,
+    pub title_edited: bool,
+    /// "processing", "failed", "pending", or nothing when there is nothing left to do.
+    pub status: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+/// The synced folder as the UI and the API see it. `working` is the recording being
+/// transcribed right now, if any.
+pub fn library(db: &Db, rule: &SyncRule, working: Option<&Path>) -> Vec<Item> {
+    let root = Path::new(rule.local_path.trim());
+    list(root)
+        .into_iter()
+        .map(|file| {
+            let abs = root.join(&file.path);
+            let rec = db.recording(&abs).unwrap_or_default();
+            let status = if working == Some(abs.as_path()) {
+                Some("processing")
+            } else if job_for(&abs, rule, db).is_none() {
+                None
+            } else if rec.error.is_some() {
+                Some("failed")
+            } else {
+                Some("pending")
+            };
+            Item {
+                id: db.file_id_for(&abs).ok().flatten(),
+                title: rec.title().map(str::to_owned),
+                title_edited: rec.title_user.is_some(),
+                title_ai: rec.title_ai,
+                error: rec.error.filter(|_| status == Some("failed")),
+                status,
+                file,
+            }
+        })
+        .collect()
 }
 
 /// Turn a path the UI sent into a real one, refusing anything that escapes `root`.
