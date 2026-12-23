@@ -10,6 +10,7 @@ type Rule = {
   local_path: string;
   keep_hierarchy: boolean;
   interval_minutes: number;
+  transcribe: boolean;
   filter: { extensions: string[]; max_size_mb: number; exclude: string[]; recent_days: number; export: "office" | "pdf" | "skip" };
 };
 type Status = { connected: boolean; email: string | null; has_client: boolean; syncing: boolean; rule: Rule };
@@ -165,10 +166,16 @@ export default function App() {
           0 = 크기 제한 없음 · 전체 기간 · 수동 동기화. 최근 N일은 Drive에 추가되거나 수정된 날 기준입니다.
         </p>
         <div className="mt-3 flex items-center justify-between">
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={rule.keep_hierarchy} onChange={(e) => setRule({ ...rule, keep_hierarchy: e.target.checked })} />
-            하위 폴더 구조 유지
-          </label>
+          <div className="flex items-center gap-5 text-sm">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={rule.keep_hierarchy} onChange={(e) => setRule({ ...rule, keep_hierarchy: e.target.checked })} />
+              하위 폴더 구조 유지
+            </label>
+            <label className="flex items-center gap-2" title="notebooklm CLI 설치와 로그인이 필요합니다. 음성 옆에 .txt 로 저장됩니다.">
+              <input type="checkbox" checked={rule.transcribe} onChange={(e) => setRule({ ...rule, transcribe: e.target.checked })} />
+              음성 자동 전사 (NotebookLM)
+            </label>
+          </div>
           <button className={btn} disabled={!dirty} onClick={() => call("save_rule", { rule })}>
             {dirty ? "규칙 저장" : "저장됨"}
           </button>

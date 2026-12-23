@@ -42,6 +42,20 @@ Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 - 앱 시작 후 첫 주기, 규칙 변경 후, 직전 동기화 실패 후에는 전체 조회
 - 로컬에서 지운 파일은 원격에 변경이 생기거나 `지금 동기화`를 누를 때 다시 받는다
 
+## 음성 자동 전사
+
+규칙의 `음성 자동 전사 (NotebookLM)`를 켜면, 음성 파일(m4a · mp3 · wav 등) 옆에 같은 이름의 `.txt` 전사문을 만든다.
+
+```sh
+uv tool install "notebooklm-py[browser]"
+notebooklm login
+```
+
+- 비공식 CLI [notebooklm-py](https://github.com/teng-lin/notebooklm-py) 사용 :: Google이 내부 동작을 바꾸면 멈출 수 있다
+- 흐름 :: 노트북 `OmniSync 전사`에 업로드 → 전사문 저장 → 올린 음성 삭제
+- `.txt`가 없는 음성은 다음 동기화 때 다시 시도한다 (옵션을 켜기 전에 받은 파일 포함)
+- 로그인 세션이 만료되면 로그에 `전사 불가`가 남는다 → `notebooklm login` 다시 실행
+
 ## 릴리스 · 자동 업데이트
 
 ```sh

@@ -121,7 +121,7 @@ async fn run_sync(app: &AppHandle) -> Result<Summary, String> {
     state.syncing.store(false, Ordering::SeqCst);
     let _ = app.emit("sync-state", false);
     match &res {
-        Ok(s) => log(app, if s.failed > 0 { "error" } else { "info" }, format!("동기화 완료 :: 다운로드 {} · 건너뜀 {} · 실패 {}", s.downloaded, s.skipped, s.failed)),
+        Ok(s) => log(app, if s.failed > 0 { "error" } else { "info" }, format!("동기화 완료 :: 다운로드 {} · 건너뜀 {} · 전사 {} · 실패 {}", s.downloaded, s.skipped, s.transcribed, s.failed)),
         Err(e) => log(app, "error", format!("동기화 실패 :: {e}")),
     }
     res

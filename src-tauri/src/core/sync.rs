@@ -8,6 +8,7 @@ use std::{
 use anyhow::{bail, Result};
 use serde::Serialize;
 
+use super::transcribe::{is_audio, transcript_path, Transcriber};
 use crate::{
     connectors::StorageConnector,
     db::{Db, Download},
@@ -19,6 +20,7 @@ pub struct Summary {
     pub downloaded: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub transcribed: usize,
 }
 
 /// What the engine reports while it runs; the app turns these into UI events.
@@ -80,11 +82,18 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
     emit(Event::Info(format!("대상 파일 {total}개")));
 
     let mut sum = Summary::default();
+    // Audio that is on disk but has no transcript yet: fresh downloads, earlier failures,
+    // and files downloaded before the option was switched on.
+    let mut untranscribed = Vec::new();
     for (i, (file, rel)) in files.iter().zip(&paths).enumerate() {
         emit(Event::Progress { current: i + 1, total, name: &file.name });
         let dest = root.join(rel);
+        let wants_transcript = rule.transcribe && is_audio(&dest);
         if !needs_download(db.get_download(source_type, &file.id)?.as_ref(), file, &dest) {
             sum.skipped += 1;
+            if wants_transcript && !transcript_path(&dest).exists() {
+                untranscribed.push(dest);
+            }
             continue;
         }
         // Download next to the target and rename, so an interrupted run never leaves a
@@ -107,11 +116,43 @@ pub async fn run(db: &Db, source_type: &str, conn: &dyn StorageConnector, rule: 
             Ok(()) => {
                 sum.downloaded += 1;
                 emit(Event::Info(format!("다운로드 완료: {}", rel.display())));
+                if wants_transcript {
+                    // A re-downloaded recording makes any old transcript stale.
+                    let _ = tokio::fs::remove_file(transcript_path(&dest)).await;
+                    untranscribed.push(dest);
+                }
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
                 sum.failed += 1;
                 emit(Event::Error(format!("다운로드 실패: {} :: {e:#}", rel.display())));
+            }
+        }
+    }
+
+    // Transcribe after all downloads, so slow transcription never delays getting the files.
+    // Failures count as failed, which makes the scheduler come back for them.
+    if !untranscribed.is_empty() {
+        emit(Event::Info(format!("전사 대상 {}개", untranscribed.len())));
+        match Transcriber::connect().await {
+            Err(e) => {
+                sum.failed += untranscribed.len();
+                emit(Event::Error(format!("전사 불가 :: {e:#}")));
+            }
+            Ok(t) => {
+                for audio in &untranscribed {
+                    let name = audio.strip_prefix(&root).unwrap_or(audio).display();
+                    match t.transcribe(audio, &transcript_path(audio)).await {
+                        Ok(()) => {
+                            sum.transcribed += 1;
+                            emit(Event::Info(format!("전사 완료: {name}")));
+                        }
+                        Err(e) => {
+                            sum.failed += 1;
+                            emit(Event::Error(format!("전사 실패: {name} :: {e:#}")));
+                        }
+                    }
+                }
             }
         }
     }

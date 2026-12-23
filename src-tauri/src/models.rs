@@ -78,6 +78,8 @@ pub struct SyncRule {
     pub keep_hierarchy: bool,
     /// 0 = manual sync only.
     pub interval_minutes: u64,
+    /// Write a `.txt` transcript next to each audio file (via NotebookLM).
+    pub transcribe: bool,
     pub filter: FileFilter,
 }
 
@@ -90,6 +92,7 @@ impl Default for SyncRule {
             local_path: String::new(),
             keep_hierarchy: true,
             interval_minutes: 0,
+            transcribe: false,
             filter: FileFilter::default(),
         }
     }
