@@ -13,30 +13,47 @@ cd src-tauri && cargo test
 
 Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 
-## Google OAuth 준비
+## 화면 구성
+
+왼쪽 메뉴는 가져오기 → 처리 → 내보내기 흐름을 따른다. 아래쪽 활동 바는 지금 하는 일을 보여 주고, 누르면 기록이 열린다.
+
+| 메뉴 | 내용 |
+| --- | --- |
+| 보관함 | 모든 규칙이 받은 파일. 제목 · 전사 · 요약 보기, 제목 수정, 다시 만들기 |
+| 소스 | 저장소 계정(연결 · 해제)과 동기화 규칙(여러 개, 규칙별 켜기 · 끄기 · 즉시 동기화) |
+| 처리 | 전사 엔진 상태 확인, 요약 지시문 |
+| 내보내기 | 로컬 API |
+| 설정 | 버전과 업데이트 확인 |
+
+## 저장소 계정 연결 (Google Drive)
 
 1. Google Cloud Console :: 프로젝트 생성 → Google Drive API 사용 설정
 2. OAuth 동의 화면 구성 (테스트 사용자에 본인 계정 추가)
 3. 사용자 인증 정보 → OAuth 클라이언트 ID → 유형 **데스크톱 앱**
-4. 앱의 계정 카드에 클라이언트 ID / Secret 입력 → `Google 계정 연결`
+4. 앱의 `소스` → `계정 추가` → Google Drive → 클라이언트 ID / Secret 입력 → 로그인
 
-권한 범위는 `drive.readonly`. ID · Secret · refresh token은 OS 키체인(`omni-sync` / `gdrive`)에만 저장된다.
+권한 범위는 `drive.readonly`. 계정마다 ID · Secret · refresh token을 OS 키체인(`omni-sync` / `account:<id>`, 첫 계정은 `gdrive`)에만 저장한다. 두 번째 Google 계정은 입력란을 비우면 첫 계정의 클라이언트로 로그인한다.
 
 ## 구조
 
 | 경로 | 역할 |
 | --- | --- |
-| `src-tauri/src/connectors/mod.rs` | `StorageConnector` trait, `registry()` (새 스토리지 등록 지점) |
-| `src-tauri/src/connectors/gdrive.rs` | Google Drive :: OAuth2(루프백 + PKCE), 목록, 다운로드/Export |
-| `src-tauri/src/core/sync.rs` | 커넥터 무관 동기화 엔진 :: 경로 계획, 중복 방지, 임시 파일 후 rename |
-| `src-tauri/src/db.rs` | SQLite :: `sync_rules`, `downloads` |
-| `src-tauri/src/lib.rs` | Tauri 커맨드, 트레이, 주기 스케줄러 |
-| `src/App.tsx` | 관리 UI |
+| `src-tauri/src/connectors/mod.rs` | `StorageConnector` trait, `providers()` · `create()` (새 저장소 등록 지점) |
+| `src-tauri/src/connectors/gdrive.rs` | Google Drive :: OAuth2(루프백 + PKCE), 목록, 변경 확인, 다운로드/Export |
+| `src-tauri/src/core/sync.rs` | 커넥터 무관 동기화 엔진 :: 경로 계획, 중복 방지, 전사 · 요약 작업 |
+| `src-tauri/src/core/transcribe.rs` | NotebookLM CLI로 전사 · 제목 · 요약, 엔진 상태 확인 |
+| `src-tauri/src/db.rs` | SQLite :: `accounts`, `sync_rules`, `items`, `recordings`, `activity`, `settings` (`PRAGMA user_version`으로 구조 변경 관리) |
+| `src-tauri/src/files.rs` · `api.rs` | 보관함 조회, 로컬 HTTP API |
+| `src-tauri/src/lib.rs` | Tauri 커맨드, 트레이, 규칙별 스케줄러 |
+| `src/App.tsx` 외 | 화면 :: `Library` · `Sources` · `Processing` · `Api` · `Activity` · `Updater` |
 
-새 스토리지 추가 :: `connectors/<name>.rs`에 trait 구현 → `registry()`에 한 줄 등록. `core/`는 수정하지 않는다.
+새 저장소 추가 :: `connectors/<name>.rs`에 trait 구현 → `providers()`에 설명 추가, `create()`에 한 줄. 화면과 `core/`는 수정하지 않는다 (연결 입력란과 원격 위치 이름은 `Provider`가 알려 준다).
+
+데이터 구조를 바꾸는 업데이트는 바꾸기 전 DB를 `omni-sync.db.v<이전 버전>.bak`으로 남긴다.
 
 ## 자동 동기화
 
+- 규칙마다 따로 돈다. 꺼 둔 규칙은 자동 · 전체 동기화에서 빠진다
 - 규칙의 `자동 동기화 주기`가 지나면 Drive 변경 목록(`changes.list`)을 요청 1회로 확인
 - 대상 폴더(하위 포함)에 추가 · 수정이 있을 때만 동기화 실행, 없으면 건너뜀
 - 앱 시작 후 첫 주기, 규칙 변경 후, 직전 동기화 실패 후에는 전체 조회
@@ -44,7 +61,7 @@ Rust(`cargo`)가 PATH에 있어야 한다 (`~/.cargo/bin`).
 
 ## 음성 자동 전사 · 요약
 
-규칙의 `음성 자동 전사 (NotebookLM)`를 켜면 음성 파일(m4a · mp3 · wav 등) 옆에 전사문(`memo.m4a.txt`)을, `요약 생성`까지 켜면 요약(`memo.m4a.summary.md`)을 만든다. 0.1.7까지 쓰던 이름(`memo.txt`)은 앱이 자동으로 옮긴다. `파일` 탭에서 파일을 눌러 읽을 수 있다.
+규칙의 `음성 자동 전사 · 제목 생성`을 켜면 음성 파일(m4a · mp3 · wav 등) 옆에 전사문(`memo.m4a.txt`)을, `요약 생성`까지 켜면 요약(`memo.m4a.summary.md`)을 만든다. 0.1.7까지 쓰던 이름(`memo.txt`)은 앱이 자동으로 옮긴다. `보관함`에서 파일을 눌러 읽을 수 있다.
 
 ```sh
 uv tool install "notebooklm-py[browser]"
@@ -55,7 +72,7 @@ notebooklm login
 - 흐름 :: 노트북 `OmniSync 전사`에 업로드 → 전사문 저장 → 요약 질문 → 올린 파일 삭제
 - 전사문만 있고 요약이 없으면 음성 대신 전사문 텍스트를 올려 요약만 만든다
 - 전사문 · 요약이 없는 음성은 다음 동기화 때 다시 시도한다 (옵션을 켜기 전에 받은 파일 포함)
-- 요약 지시문은 규칙에서 수정 가능. 이미 만든 요약은 바뀌지 않으며, `파일` 탭의 `요약 다시 만들기`로 새로 만든다 (성공한 뒤에만 기존 결과를 교체)
+- 요약 지시문은 `처리` 메뉴에서 수정하며 모든 규칙에 적용된다. 이미 만든 요약은 바뀌지 않으며, `보관함`의 `요약 다시 만들기`로 새로 만든다 (성공한 뒤에만 기존 결과를 교체)
 - 원본 녹음을 다시 내려받으면 그 녹음의 전사문 · 요약 · AI 제목은 지우고 새로 만든다
 - 처리 후 NotebookLM에 남은 업로드는 다음 처리 시작 때 지운다
 - 실패가 이어지면 자동 동기화 간격을 두 배씩 늘린다 (최대 6시간)
@@ -64,12 +81,12 @@ notebooklm login
 ## 제목
 
 - 전사할 때 NotebookLM이 내용 기준으로 제목을 붙인다 (요약과 같은 질문으로 함께 받음)
-- `파일` 탭에서 `제목 수정`으로 바꿀 수 있다. 직접 쓴 제목은 다시 전사해도 유지되고, 비우면 AI 제목으로 돌아간다
+- `보관함`에서 `제목 수정`으로 바꿀 수 있다. 직접 쓴 제목은 다시 전사해도 유지되고, 비우면 AI 제목으로 돌아간다
 - 제목은 앱 DB에 저장한다. 실제 파일 이름은 바꾸지 않는다
 
 ## 로컬 API
 
-`연동` 탭에서 켠다. 127.0.0.1에서만 열리고, 조회 전용이며, 앱이 켜져 있을 때만 응답한다.
+`내보내기` 메뉴에서 켠다. 127.0.0.1에서만 열리고, 조회 전용이며, 앱이 켜져 있을 때만 응답한다.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:47615/v1/recordings
@@ -83,8 +100,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:47615/v1/recordings
 | `GET /v1/recordings/{id}/summary` | 요약 (`text/markdown`) |
 | `GET /v1/health` | 동작 확인, 앱 버전 |
 
-- 인증 :: 모든 요청에 `Authorization: Bearer <토큰>`. 토큰은 OS 키체인에 보관하고 `연동` 탭에서 복사 · 재발급
-- `id` :: Drive 파일 ID. 앱이 내려받은 음성만 나온다
+- 인증 :: 모든 요청에 `Authorization: Bearer <토큰>`. 토큰은 OS 키체인에 보관하고 `내보내기` 메뉴에서 복사 · 재발급
+- `id` :: 저장소의 파일 ID. 앱이 내려받은 음성만 나오며, 모든 규칙의 녹음이 함께 나온다
+- `item_id` · `source` :: 앱 내부 ID와 받은 규칙. 같은 파일을 여러 규칙이 받으면 `id`가 겹치므로 `item_id`로 조회한다 (`/v1/recordings/{item_id}`)
 - 오류 :: `{"error": {"code", "message"}}` 형식. 401 `unauthorized`, 403 `forbidden_host`, 404 `not_found` · `not_ready`, 400 `invalid_since`
 
 ## 릴리스 · 자동 업데이트

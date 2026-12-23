@@ -98,7 +98,7 @@ export function useUpdater() {
 
   const chip = (
     <button
-      className="flex h-7 items-center gap-1.5 rounded-full border border-slate-300 bg-white px-2.5 text-xs text-slate-600 hover:bg-slate-100"
+      className="flex h-7 w-fit items-center gap-1.5 rounded-full border border-slate-300 bg-white px-2.5 text-xs text-slate-600 hover:bg-slate-100"
       title={available ? "새 버전이 있습니다" : "업데이트 확인"}
       onClick={() => (available || phase.kind === "working" ? setOpen(true) : check())}
     >
@@ -201,7 +201,7 @@ export function useUpdater() {
       {body}
     </section>
   );
-  return { chip, panel };
+  return { chip, panel, version, check: () => check() };
 }
 
 function Row({ children, actions }: { children: React.ReactNode; actions: React.ReactNode }) {

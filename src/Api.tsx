@@ -1,26 +1,13 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Copy } from "./bits";
 import { btn, btnGhost, card, input } from "./ui";
 
 type ApiStatus = { enabled: boolean; port: number; running: boolean; token: string | null; error: string | null };
 
-function Copy({ text, label = "복사" }: { text: string; label?: string }) {
-  const [done, setDone] = useState(false);
-  useEffect(() => {
-    if (!done) return;
-    const t = setTimeout(() => setDone(false), 1500);
-    return () => clearTimeout(t);
-  }, [done]);
-  return (
-    <button className={btnGhost} onClick={() => navigator.clipboard.writeText(text).then(() => setDone(true))}>
-      {done ? "복사됨" : label}
-    </button>
-  );
-}
-
 const ENDPOINTS = [
   ["GET /v1/recordings", "녹음 목록. ?q=검색어, ?since=2026-12-23T00:00:00Z"],
-  ["GET /v1/recordings/{id}", "제목 · 전사 · 요약 전체"],
+  ["GET /v1/recordings/{id}", "제목 · 전사 · 요약 전체. id 자리에 item_id도 쓸 수 있음"],
   ["GET /v1/recordings/{id}/transcript", "전사문 (text/plain)"],
   ["GET /v1/recordings/{id}/summary", "요약 (text/markdown)"],
   ["GET /v1/health", "동작 확인과 앱 버전"],
@@ -45,12 +32,13 @@ export default function Api() {
   useEffect(() => void call("get_api"), []);
 
   if (!status) return <p className="p-2 text-sm text-slate-500">{error || "불러오는 중…"}</p>;
+  // Shown inside the page's own column, so no wrapper of its own.
 
   const base = `http://127.0.0.1:${status.port}`;
   const curl = `curl -H "Authorization: Bearer ${status.token ?? "<토큰>"}" ${base}/v1/recordings`;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+    <>
       <section className={card}>
         <div className="flex items-start justify-between gap-4">
           <div>
@@ -122,9 +110,9 @@ export default function Api() {
           </tbody>
         </table>
         <p className="mt-3 text-xs text-slate-500">
-          <code>id</code>는 Drive 파일 ID라서 로컬 파일 이름이 바뀌어도 유지됩니다. 전사 · 요약이 아직 없으면 404(<code>not_ready</code>)를 돌려줍니다.
+          <code>id</code>는 저장소의 파일 ID라서 로컬 파일 이름이 바뀌어도 유지됩니다. 같은 파일을 여러 규칙이 받는다면 겹치지 않는 <code>item_id</code>를 쓰세요. 전사 · 요약이 아직 없으면 404(<code>not_ready</code>)를 돌려줍니다.
         </p>
       </section>
-    </div>
+    </>
   );
 }

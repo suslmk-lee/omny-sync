@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Confirm, small } from "./bits";
 import { btn, btnGhost, card, input } from "./ui";
 
 type Item = {
+  rule_id: number;
+  rule_name: string;
   path: string;
   name: string;
   size: number;
@@ -25,7 +28,7 @@ const when = (secs: number) => {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
 const isText = (f: Item) => /\.(txt|md)$/i.test(f.name);
-const small = "h-7 shrink-0 rounded border border-slate-300 bg-white px-2 text-xs hover:bg-slate-100 disabled:opacity-50";
+const keyOf = (f: Item) => `${f.rule_id}:${f.path}`;
 
 /** Just enough Markdown for NotebookLM's answers: headings, bullets, and bold. */
 function Markdown({ text }: { text: string }) {
@@ -59,31 +62,16 @@ function Status({ status }: { status: Item["status"] }) {
   return null;
 }
 
-/** A button that asks for a second click before doing something that replaces existing work. */
-function Confirm({ label, disabled, onConfirm }: { label: string; disabled: boolean; onConfirm: () => void }) {
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    if (!armed) return;
-    const t = setTimeout(() => setArmed(false), 4000);
-    return () => clearTimeout(t);
-  }, [armed]);
-  return (
-    <button
-      className={small + (armed ? " !border-red-300 !bg-red-50 text-red-700" : "")}
-      disabled={disabled}
-      onClick={() => (armed ? (setArmed(false), onConfirm()) : setArmed(true))}
-    >
-      {armed ? "한 번 더 누르면 실행" : label}
-    </button>
-  );
-}
-
-/** Browser for the synced folder; `stamp` changes whenever the list should be re-read. */
-export default function Files({ stamp, syncing }: { stamp: number; syncing: boolean }) {
+/**
+ * Everything the rules have brought in, with titles, transcripts and summaries.
+ * `stamp` changes whenever the list should be re-read.
+ */
+export default function Library({ stamp, syncing, hasRules, onSetup }: { stamp: number; syncing: boolean; hasRules: boolean; onSetup: () => void }) {
   const [files, setFiles] = useState<Item[] | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [query, setQuery] = useState("");
+  const [ruleFilter, setRuleFilter] = useState(0); // 0 = every rule
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<View>("summary");
   const [text, setText] = useState<string | null>(null); // null = loading
@@ -99,18 +87,19 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
     );
   }, [stamp, local]);
 
-  const file = files?.find((f) => f.path === selected) ?? null;
+  const file = files?.find((f) => keyOf(f) === selected) ?? null;
+  const rules = [...new Map((files ?? []).map((f) => [f.rule_id, f.rule_name])).entries()];
   // What can be shown for this file, and under which reader kind.
   const kind = !file ? null : file.audio ? (view === "summary" ? file.summary && "summary" : file.transcript && "transcript") : isText(file) && "self";
   // Re-read the text when the file's results change, not on every list refresh.
-  const version = file ? `${file.path}|${kind}|${file.transcript}|${file.summary}|${file.status}` : "";
+  const version = file ? `${keyOf(file)}|${kind}|${file.transcript}|${file.summary}|${file.status}` : "";
 
   useEffect(() => {
     setCopied(false);
     if (!file || !kind) return setText("");
     let stale = false;
     setText(null);
-    invoke<string>("read_local_text", { path: file.path, kind }).then(
+    invoke<string>("read_local_text", { ruleId: file.rule_id, path: file.path, kind }).then(
       (t) => !stale && setText(t),
       (e) => !stale && setText(`불러오지 못했습니다: ${e}`),
     );
@@ -118,10 +107,11 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
   }, [version]);
 
   const q = query.trim().toLowerCase();
-  const shown = files?.filter((f) => !q || f.path.toLowerCase().includes(q) || f.title?.toLowerCase().includes(q)) ?? [];
+  const shown =
+    files?.filter((f) => (!ruleFilter || f.rule_id === ruleFilter) && (!q || f.path.toLowerCase().includes(q) || f.title?.toLowerCase().includes(q))) ?? [];
 
   const pick = (f: Item) => {
-    setSelected(f.path);
+    setSelected(keyOf(f));
     setDraft(null);
     setNotice("");
     // Open on the summary when there is one: that is what people want to read first.
@@ -130,16 +120,17 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
   const move = (e: React.KeyboardEvent) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const i = shown.findIndex((f) => f.path === selected);
+    const i = shown.findIndex((f) => keyOf(f) === selected);
     const next = shown[Math.min(shown.length - 1, Math.max(0, i + (e.key === "ArrowDown" ? 1 : -1)))];
     if (!next) return;
     pick(next);
-    list.current?.querySelector(`[data-path="${CSS.escape(next.path)}"]`)?.scrollIntoView({ block: "nearest" });
+    list.current?.querySelector(`[data-key="${CSS.escape(keyOf(next))}"]`)?.scrollIntoView({ block: "nearest" });
   };
   const run = (cmd: string, args: Record<string, unknown>) =>
     invoke(cmd, args).then(() => setNotice(""), (e) => setNotice(String(e))).then(() => setLocal((n) => n + 1));
-  const saveTitle = (title: string) => file && run("set_title", { path: file.path, title }).then(() => setDraft(null));
-  const reprocess = (what: "transcript" | "summary" | "retry") => file && run("reprocess_file", { path: file.path, what });
+  const target = file && { ruleId: file.rule_id, path: file.path };
+  const saveTitle = (title: string) => target && run("set_title", { ...target, title }).then(() => setDraft(null));
+  const reprocess = (what: "transcript" | "summary" | "retry") => target && run("reprocess_file", { ...target, what });
   const copy = () => navigator.clipboard.writeText(text ?? "").then(() => setCopied(true));
 
   const tab = (v: View, label: string, has: boolean) => (
@@ -156,15 +147,23 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[19rem_1fr] gap-3">
       <section className={card + " flex min-h-0 flex-col !p-0"}>
-        <div className="border-b border-slate-200 p-2">
+        <div className="space-y-2 border-b border-slate-200 p-2">
           <input className={input} type="search" placeholder="제목 · 파일 이름 검색" value={query} onChange={(e) => setQuery(e.target.value)} />
+          {rules.length > 1 && (
+            <select className={input + " select"} aria-label="규칙으로 거르기" value={ruleFilter} onChange={(e) => setRuleFilter(+e.target.value)}>
+              <option value={0}>모든 규칙</option>
+              {rules.map(([id, name]) => (
+                <option key={id} value={id}>{name}</option>
+              ))}
+            </select>
+          )}
         </div>
         <ul ref={list} className="min-h-0 flex-1 overflow-y-auto focus:outline-none" tabIndex={0} onKeyDown={move} aria-label="동기화된 파일">
           {shown.map((f) => (
-            <li key={f.path} data-path={f.path}>
+            <li key={keyOf(f)} data-key={keyOf(f)}>
               <button
                 tabIndex={-1}
-                className={`block w-full border-b border-slate-100 px-3 py-2 text-left hover:bg-slate-50 ${f.path === selected ? "bg-blue-50 hover:bg-blue-50" : ""}`}
+                className={`block w-full border-b border-slate-100 px-3 py-2 text-left hover:bg-slate-50 ${keyOf(f) === selected ? "bg-blue-50 hover:bg-blue-50" : ""}`}
                 onClick={() => pick(f)}
               >
                 <span className="flex items-center gap-2">
@@ -173,7 +172,10 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
                 </span>
                 {f.title && <span className="mt-0.5 block truncate text-xs text-slate-500" title={f.path}>{f.name}</span>}
                 <span className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
-                  <span className="min-w-0 flex-1 truncate">{when(f.modified)} · {size(f.size)}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {when(f.modified)} · {size(f.size)}
+                    {rules.length > 1 && ` · ${f.rule_name}`}
+                  </span>
                   {f.transcript && <span className={chip + " bg-blue-100 text-blue-700"}>전사</span>}
                   {f.summary && <span className={chip + " bg-blue-100 text-blue-700"}>요약</span>}
                 </span>
@@ -181,7 +183,12 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
             </li>
           ))}
           {files && shown.length === 0 && (
-            <li className="p-4 text-sm text-slate-500">{error || (query ? "검색 결과가 없습니다." : "동기화된 파일이 없습니다. '지금 동기화'를 눌러 받아 보세요.")}</li>
+            <li className="p-4 text-sm text-slate-500">
+              {error || (query || ruleFilter ? "조건에 맞는 파일이 없습니다." : hasRules ? "아직 받은 파일이 없습니다. '지금 동기화'를 눌러 받아 보세요." : "가져올 곳이 아직 없습니다.")}
+              {!hasRules && !error && (
+                <button className={btn + " mt-3 block"} onClick={onSetup}>소스 연결하기</button>
+              )}
+            </li>
           )}
           {!files && <li className="p-4 text-sm text-slate-500">불러오는 중…</li>}
         </ul>
@@ -221,13 +228,13 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
                   </div>
                 )}
                 <p className="mt-0.5 truncate text-xs text-slate-500" title={file.path}>
-                  {file.path} · {when(file.modified)} · {size(file.size)}
+                  {file.rule_name} · {file.path} · {when(file.modified)} · {size(file.size)}
                 </p>
               </div>
               {draft === null && (
                 <div className="flex shrink-0 gap-2">
                   {kind && text && <button className={btnGhost} onClick={copy}>{copied ? "복사됨" : "복사"}</button>}
-                  <button className={btnGhost} onClick={() => invoke("reveal_local_file", { path: file.path })}>Finder에서 보기</button>
+                  <button className={btnGhost} onClick={() => invoke("reveal_local_file", { ruleId: file.rule_id, path: file.path })}>Finder에서 보기</button>
                 </div>
               )}
             </div>
@@ -265,8 +272,8 @@ export default function Files({ stamp, syncing }: { stamp: number; syncing: bool
                   {!file.audio
                     ? "이 형식은 미리 볼 수 없습니다. Finder에서 열어 주세요."
                     : view === "summary"
-                      ? "요약이 아직 없습니다. 설정에서 '요약 생성'을 켜면 만들어집니다."
-                      : "전사문이 아직 없습니다. 설정에서 '음성 자동 전사'를 켜면 만들어집니다."}
+                      ? "요약이 아직 없습니다. 소스의 규칙에서 '요약 생성'을 켜면 만들어집니다."
+                      : "전사문이 아직 없습니다. 소스의 규칙에서 '음성 자동 전사'를 켜면 만들어집니다."}
                 </p>
               ) : text === null ? (
                 <p className="text-slate-500">불러오는 중…</p>
