@@ -22,7 +22,10 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 
-use crate::core::sync::{self, Event, Summary};
+use crate::core::{
+    sync::{self, Event, Summary},
+    transcribe,
+};
 use models::SyncRule;
 
 struct AppState {
@@ -72,6 +75,9 @@ fn log(app: &AppHandle, level: &str, message: String) {
 
 #[tauri::command]
 fn get_status(state: State<AppState>) -> Result<AppStatus, String> {
+    // The window's first call: seeing this in the log means the UI loaded and can reach us.
+    static READY: std::sync::Once = std::sync::Once::new();
+    READY.call_once(|| tracing::info!("창 준비됨"));
     let creds = Credentials::load();
     Ok(AppStatus {
         connected: creds.as_ref().is_some_and(|c| c.refresh_token.is_some()),
@@ -160,10 +166,23 @@ async fn run_sync(app: &AppHandle) -> Result<Summary, String> {
     let state = app.state::<AppState>();
     exclusive(app, "동기화", async {
         let rule = state.db.get_rule()?;
+        migrate(app, &rule);
         let conn = state.connectors.get(rule.source_type.as_str()).ok_or_else(|| anyhow::anyhow!("지원하지 않는 소스: {}", rule.source_type))?;
         sync::run(&state.db, &rule.source_type, conn.as_ref(), &rule, &|e| forward(app, e)).await
     })
     .await
+}
+
+/// Bring result files written by older versions up to the current naming.
+fn migrate(app: &AppHandle, rule: &SyncRule) {
+    let root = std::path::Path::new(rule.local_path.trim());
+    if root.as_os_str().is_empty() {
+        return;
+    }
+    let moved = files::migrate_sidecars(root, &app.state::<AppState>().db);
+    if moved > 0 {
+        log(app, "info", format!("전사 · 요약 파일 {moved}개를 새 이름 형식(파일명.m4a.txt)으로 옮겼습니다"));
+    }
 }
 
 /// For one recording: redo the transcript (`what` = "transcript"), redo just the summary
@@ -181,16 +200,28 @@ async fn reprocess_file(app: AppHandle, path: String, what: String) -> Result<Su
         "summary" => "요약 다시 만들기",
         _ => "전사 · 요약",
     };
-    exclusive(&app, label, async {
-        if what != "retry" {
-            sync::discard(&state.db, &audio, what == "transcript").await;
+    // Redoing writes over the old result only once the new one exists, so a failure
+    // (expired login, network) costs nothing.
+    let job = match what.as_str() {
+        "retry" => sync::job_for(&audio, &rule, &state.db),
+        _ => {
+            let wants_title = state.db.recording(&audio).is_ok_and(|r| r.title_user.is_none());
+            let (txt, md) = (transcribe::transcript_path(&audio), transcribe::summary_path(&audio));
+            let transcript = what == "transcript" || !txt.exists();
+            Some(sync::Job { transcript, summary: what == "summary" || rule.summarize || md.exists(), title: wants_title, audio: audio.clone() })
         }
+    };
+    let sum = exclusive(&app, label, async {
         let mut sum = Summary::default();
-        let jobs: Vec<_> = sync::job_for(&audio, &rule, &state.db).into_iter().collect();
-        sync::run_jobs(&state.db, &rule, &jobs, &|e| forward(&app, e), &mut sum).await;
+        sync::run_jobs(&state.db, &rule, job.as_slice(), &|e| forward(&app, e), &mut sum).await;
         Ok(sum)
     })
-    .await
+    .await?;
+    if sum.failed > 0 {
+        let why = state.db.recording(&audio).ok().and_then(|r| r.error).unwrap_or_default();
+        return Err(format!("{label}에 실패했습니다. 기존 결과는 그대로 있습니다. {why}"));
+    }
+    Ok(sum)
 }
 
 /// Set the user's own title; empty restores the AI one.
@@ -453,6 +484,9 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            if let Ok(rule) = app.state::<AppState>().db.get_rule() {
+                migrate(app.handle(), &rule);
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(e) = apply_api(&handle).await.error {
@@ -468,6 +502,9 @@ pub fn run() {
                 // The rule as of the last fully successful sync. While it is unchanged, a
                 // "no changes" answer from the connector is enough to skip the run.
                 let mut settled: Option<String> = None;
+                // Consecutive failed runs. Each one doubles the wait, so an expired login or a
+                // dead network isn't hammered every interval.
+                let mut failures = 0u32;
                 for tick in 0u64.. {
                     // The window checks for updates when it loads; this covers an app left
                     // running for days. It only announces: installing is the user's call.
@@ -479,7 +516,8 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let state = handle.state::<AppState>();
                     let Ok(rule) = state.db.get_rule() else { continue };
-                    if rule.interval_minutes == 0 || last.elapsed() < Duration::from_secs(rule.interval_minutes * 60) {
+                    let wait = (rule.interval_minutes * 60).saturating_mul(1 << failures.min(6)).min(6 * 3600).max(rule.interval_minutes * 60);
+                    if rule.interval_minutes == 0 || last.elapsed() < Duration::from_secs(wait) {
                         continue;
                     }
                     last = Instant::now();
@@ -494,8 +532,16 @@ pub fn run() {
                         }
                     }
                     settled = match run_sync(&handle).await {
-                        Ok(s) if s.failed == 0 => snapshot,
-                        _ => None, // retry in full next time
+                        Ok(s) if s.failed == 0 => {
+                            failures = 0;
+                            snapshot
+                        }
+                        _ => {
+                            failures += 1;
+                            let next = (rule.interval_minutes * 60).saturating_mul(1 << failures.min(6)).min(6 * 3600).max(rule.interval_minutes * 60) / 60;
+                            log(&handle, "info", format!("실패한 항목이 있어 약 {next}분 뒤 다시 시도합니다"));
+                            None // retry in full next time
+                        }
                     };
                 }
             });
