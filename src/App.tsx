@@ -10,7 +10,7 @@ type Rule = {
   local_path: string;
   keep_hierarchy: boolean;
   interval_minutes: number;
-  filter: { extensions: string[]; max_size_mb: number; exclude: string[]; export: "office" | "pdf" | "skip" };
+  filter: { extensions: string[]; max_size_mb: number; exclude: string[]; recent_days: number; export: "office" | "pdf" | "skip" };
 };
 type Status = { connected: boolean; email: string | null; has_client: boolean; syncing: boolean; rule: Rule };
 type Log = { time: string; level: string; message: string };
@@ -144,6 +144,9 @@ export default function App() {
           </Field>
           <Field label="최대 크기 MB (0 = 제한 없음)">
             <input className={input} type="number" min={0} value={rule.filter.max_size_mb} onChange={(e) => filter({ max_size_mb: Math.max(0, Math.floor(+e.target.value)) })} />
+          </Field>
+          <Field label="최근 며칠만 (추가·수정일 기준, 0 = 전체)">
+            <input className={input} type="number" min={0} value={rule.filter.recent_days} onChange={(e) => filter({ recent_days: Math.max(0, Math.floor(+e.target.value)) })} />
           </Field>
           <Field label="자동 동기화 주기 분 (0 = 수동)">
             <input className={input} type="number" min={0} value={rule.interval_minutes} onChange={(e) => setRule({ ...rule, interval_minutes: Math.max(0, Math.floor(+e.target.value)) })} />

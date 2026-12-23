@@ -75,6 +75,7 @@ struct DriveFile {
     size: Option<String>, // Drive sends int64 as a string
     md5_checksum: Option<String>,
     modified_time: Option<String>,
+    created_time: Option<String>,
 }
 
 #[derive(Default)]
@@ -244,7 +245,7 @@ impl StorageConnector for GDrive {
             loop {
                 let mut req = self.http.get(format!("{API}/files")).bearer_auth(self.access_token().await?).query(&[
                     ("q", q.as_str()),
-                    ("fields", "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)"),
+                    ("fields", "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime,createdTime)"),
                     ("pageSize", "1000"),
                     ("supportsAllDrives", "true"),
                     ("includeItemsFromAllDrives", "true"),
@@ -270,7 +271,10 @@ impl StorageConnector for GDrive {
                         (f.name, None)
                     };
                     let size = f.size.and_then(|s| s.parse().ok());
-                    if !filter.matches(&join(&name.replace('/', "_")), size) {
+                    // An old file uploaded today keeps its old modifiedTime, so "recent" means
+                    // whichever is later: added to Drive, or modified.
+                    let changed = f.created_time.as_deref().max(f.modified_time.as_deref()).unwrap_or_default();
+                    if !filter.matches(&join(&name.replace('/', "_")), size, changed) {
                         continue;
                     }
                     out.push(FileMetadata {

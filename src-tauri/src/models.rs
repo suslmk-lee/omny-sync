@@ -34,11 +34,22 @@ pub struct FileFilter {
     /// 0 = unlimited.
     pub max_size_mb: u64,
     pub exclude: Vec<String>,
+    /// Only files added or modified within the last N days; 0 = all.
+    pub recent_days: u64,
     pub export: ExportFormat,
 }
 
 impl FileFilter {
-    pub fn matches(&self, rel_path: &str, size: Option<u64>) -> bool {
+    /// `changed` is when the file was last added or modified, as an RFC 3339 UTC
+    /// timestamp ("2026-12-20T01:02:03Z"); empty = unknown, which passes.
+    pub fn matches(&self, rel_path: &str, size: Option<u64>, changed: &str) -> bool {
+        if self.recent_days > 0 && !changed.is_empty() {
+            let cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(self.recent_days.min(36_500) as i64);
+            // Same format and zone on both sides, so string order is time order.
+            if cutoff.format(&time::format_description::well_known::Rfc3339).is_ok_and(|c| changed < c.as_str()) {
+                return false;
+            }
+        }
         let path = rel_path.to_lowercase();
         let name = path.rsplit('/').next().unwrap_or(&path);
         let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -110,11 +121,19 @@ mod tests {
     #[test]
     fn filter_matches() {
         let f = FileFilter { extensions: vec![".MP3".into(), "wav".into()], max_size_mb: 1, exclude: vec!["Draft".into()], ..Default::default() };
-        assert!(f.matches("a/song.mp3", Some(10)));
-        assert!(f.matches("song.WAV", None));
-        assert!(!f.matches("song.txt", Some(10)));
-        assert!(!f.matches("song.mp3", Some(2 * 1024 * 1024)));
-        assert!(!f.matches("drafts/song.mp3", Some(10)));
-        assert!(FileFilter::default().matches("anything", Some(u64::MAX)));
+        assert!(f.matches("a/song.mp3", Some(10), ""));
+        assert!(f.matches("song.WAV", None, ""));
+        assert!(!f.matches("song.txt", Some(10), ""));
+        assert!(!f.matches("song.mp3", Some(2 * 1024 * 1024), ""));
+        assert!(!f.matches("drafts/song.mp3", Some(10), ""));
+        assert!(FileFilter::default().matches("anything", Some(u64::MAX), ""));
+
+        let recent = FileFilter { recent_days: 3, ..Default::default() };
+        let days_ago = |d| (time::OffsetDateTime::now_utc() - time::Duration::days(d)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        assert!(recent.matches("a", None, &days_ago(2)));
+        assert!(!recent.matches("a", None, &days_ago(4)));
+        assert!(!recent.matches("a", None, "2020-01-01T00:00:00.000Z"));
+        assert!(recent.matches("a", None, "")); // unknown date is not dropped
+        assert!(FileFilter::default().matches("a", None, "2020-01-01T00:00:00.000Z"));
     }
 }
