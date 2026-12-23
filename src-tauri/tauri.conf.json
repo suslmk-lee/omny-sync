@@ -34,7 +34,7 @@
     ],
     "createUpdaterArtifacts": true,
     "macOS": {
-      "signingIdentity": "-",
+      "signingIdentity": "OmniSync Code Signing",
       "minimumSystemVersion": "11.0"
     }
   },

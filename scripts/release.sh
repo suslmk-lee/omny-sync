@@ -11,6 +11,14 @@ case "$(uname -m)" in arm64) ARCH=aarch64 ;; *) ARCH=x86_64 ;; esac
 
 [ -z "$(git status --porcelain)" ] || { echo "working tree not clean" >&2; exit 1; }
 
+# The app is signed with a fixed self-signed identity, so macOS sees every release as the
+# same app and doesn't ask for keychain access again after each update.
+security find-identity -p codesigning | grep -q '"OmniSync Code Signing"' || {
+  echo "signing identity 'OmniSync Code Signing' is not in the keychain." >&2
+  echo "restore it: security import ~/.tauri/omni-sync-codesign.p12 -P \"\$(cat ~/.tauri/omni-sync-codesign.pass)\" -T /usr/bin/codesign" >&2
+  exit 1
+}
+
 export TAURI_SIGNING_PRIVATE_KEY="$(cat "${OMNI_SYNC_KEY:-$HOME/.tauri/omni-sync.key}")"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
 npm run tauri build -- --bundles app,dmg

@@ -120,6 +120,16 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:47615/v1/recordings
 - `item_id` · `source` :: 앱 내부 ID와 받은 규칙. 같은 파일을 여러 규칙이 받으면 `id`가 겹치므로 `item_id`로 조회한다 (`/v1/recordings/{item_id}`)
 - 오류 :: `{"error": {"code", "message"}}` 형식. 401 `unauthorized`, 403 `forbidden_host`, 404 `not_found` · `not_ready`, 400 `invalid_since`
 
+## 알림 · 자동 실행 · 로그인 만료
+
+`설정` 메뉴에서 켜고 끈다.
+
+- 자동 실행 :: 로그인하면 창 없이 메뉴 막대에서 시작한다 (LaunchAgent, `--hidden` 인자)
+- 알림 :: 새 파일과 요약, 전송 승인 대기, 로그인 만료, 전송 실패. 녹음 내용은 넣지 않고, 창을 보고 있을 때는 보내지 않는다
+- Google 로그인 만료 (`invalid_grant`) :: 죽은 토큰을 지워 계정을 "연결되지 않음"으로 표시하고, 상단 안내와 알림으로 다시 연결하게 한다. OAuth 클라이언트가 "테스트" 상태면 7일마다 일어난다
+- NotebookLM 로그인 만료 :: 상단 안내와 `처리` 메뉴 표시. `notebooklm login` 후 `다시 확인`을 누르면 사라진다
+- 규칙의 `로컬에서 지운 파일은 다시 받지 않기` :: 켜면 지운 파일을 다시 내려받지 않는다. 원격에서 파일이 바뀌면 새로 받는다
+
 ## 릴리스 · 자동 업데이트
 
 ```sh
@@ -129,6 +139,7 @@ scripts/release.sh
 ```
 
 - 버전 원본 :: `src-tauri/Cargo.toml`
+- 앱 서명 :: 자체 서명 인증서 `OmniSync Code Signing` (로그인 키체인). 릴리스마다 같은 서명이라 업데이트 뒤에도 macOS가 키체인 접근을 다시 묻지 않는다. 백업은 `~/.tauri/omni-sync-codesign.p12` (암호 `~/.tauri/omni-sync-codesign.pass`)이며, 다른 Mac에서 릴리스하려면 이 인증서를 가져와야 한다. Apple 공증은 아니므로 다른 Mac에서 처음 열 때 Gatekeeper 경고는 그대로 뜬다
 - 업데이트 서명 키 :: `~/.tauri/omni-sync.key` (저장소에 넣지 않는다. 분실 시 기존 설치본은 업데이트 불가)
 - 앱 헤더의 버전 표시를 누르면 최신 릴리스를 확인하고, 새 버전이 있으면 릴리스 노트와 `지금 업데이트` 버튼이 나온다 (다운로드 → 설치 → 동기화가 없을 때 재시작)
 - 창을 열 때와 6시간마다 자동으로 확인해 새 버전을 알린다. 설치는 사용자가 누를 때만 한다
