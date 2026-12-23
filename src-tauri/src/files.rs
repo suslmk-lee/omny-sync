@@ -1,0 +1,124 @@
+//! Read-only view of the synced folder for the UI.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+
+use crate::core::transcribe::{is_audio, summary_path, transcript_path};
+
+#[derive(Serialize)]
+pub struct LocalFile {
+    /// Relative to the synced folder, `/`-separated.
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    /// Seconds since the Unix epoch.
+    pub modified: u64,
+    pub audio: bool,
+    pub transcript: bool,
+    pub summary: bool,
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.ends_with(".part") {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => walk(&path, out),
+            Ok(t) if t.is_file() => out.push(path),
+            _ => {} // symlinks could lead outside the folder
+        }
+    }
+}
+
+/// Every file under `root`, newest first. Transcripts and summaries are not listed on
+/// their own; they show up as flags on the recording they belong to.
+pub fn list(root: &Path) -> Vec<LocalFile> {
+    let mut paths = Vec::new();
+    walk(root, &mut paths);
+    let all: HashSet<&PathBuf> = paths.iter().collect();
+    let sidecars: HashSet<PathBuf> = paths.iter().filter(|p| is_audio(p)).flat_map(|p| [transcript_path(p), summary_path(p)]).collect();
+
+    let mut files: Vec<LocalFile> = paths
+        .iter()
+        .filter(|p| !sidecars.contains(*p))
+        .filter_map(|p| {
+            let meta = p.metadata().ok()?;
+            let audio = is_audio(p);
+            Some(LocalFile {
+                path: p.strip_prefix(root).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+                name: p.file_name()?.to_string_lossy().into_owned(),
+                size: meta.len(),
+                modified: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()),
+                audio,
+                transcript: audio && all.contains(&transcript_path(p)),
+                summary: audio && all.contains(&summary_path(p)),
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    files
+}
+
+/// Turn a path the UI sent into a real one, refusing anything that escapes `root`.
+pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
+    let root = root.canonicalize().context("동기화 폴더를 찾을 수 없습니다")?;
+    let path = root.join(rel).canonicalize().context("파일을 찾을 수 없습니다")?;
+    if !path.starts_with(&root) {
+        bail!("동기화 폴더 밖의 파일입니다");
+    }
+    Ok(path)
+}
+
+/// Text to show for a listed file: its transcript, its summary, or (for plain text files) itself.
+pub fn read_text(root: &Path, rel: &str, kind: &str) -> Result<String> {
+    let file = resolve(root, rel)?;
+    let target = match kind {
+        "transcript" => transcript_path(&file),
+        "summary" => summary_path(&file),
+        _ if matches!(file.extension().and_then(|e| e.to_str()), Some("txt" | "md")) => file,
+        _ => bail!("미리 볼 수 없는 형식입니다"),
+    };
+    if target.metadata().context("파일을 찾을 수 없습니다")?.len() > 5 * 1024 * 1024 {
+        bail!("파일이 너무 큽니다 (5MB 초과)");
+    }
+    Ok(std::fs::read_to_string(&target)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_recordings_with_their_sidecars_and_blocks_escapes() {
+        let base = std::env::temp_dir().join(format!("omni-sync-files-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        for (name, body) in [("a.m4a", "x"), ("a.txt", "전사"), ("a.summary.md", "요약"), ("sub/b.mp3", "x"), ("notes.txt", "메모"), (".hidden", "x"), ("c.m4a.part", "x")] {
+            std::fs::write(root.join(name), body).unwrap();
+        }
+        std::fs::write(base.join("secret.txt"), "비밀").unwrap();
+
+        let files = list(&root);
+        let mut names: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.transcript, f.summary)).collect();
+        names.sort();
+        assert_eq!(names, [("a.m4a", true, true), ("notes.txt", false, false), ("sub/b.mp3", false, false)]);
+
+        assert_eq!(read_text(&root, "a.m4a", "transcript").unwrap(), "전사");
+        assert_eq!(read_text(&root, "a.m4a", "summary").unwrap(), "요약");
+        assert_eq!(read_text(&root, "notes.txt", "self").unwrap(), "메모");
+        assert!(read_text(&root, "a.m4a", "self").is_err()); // not text
+        assert!(read_text(&root, "sub/b.mp3", "transcript").is_err()); // none yet
+        assert!(read_text(&root, "../secret.txt", "self").is_err());
+        assert!(resolve(&root, "/etc/hosts").is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}
