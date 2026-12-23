@@ -34,4 +34,4 @@ JSON
 
 git tag "$TAG"
 git push origin HEAD "$TAG"
-gh release create "$TAG" "$OUT"/* --repo "$REPO" --title "$TAG" --generate-notes
+gh release create "$TAG" "$OUT"/* --repo "$REPO" --title "$TAG" --verify-tag --generate-notes
