@@ -167,8 +167,15 @@ pub fn run() {
                     &MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?,
                 ],
             )?;
+            // macOS menu bar icons are monochrome templates; elsewhere the app icon is the norm.
+            let tray_icon = if cfg!(target_os = "macos") {
+                tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?
+            } else {
+                app.default_window_icon().expect("bundled icon").clone()
+            };
             TrayIconBuilder::new()
-                .icon(app.default_window_icon().expect("bundled icon").clone())
+                .icon(tray_icon)
+                .icon_as_template(cfg!(target_os = "macos"))
                 .tooltip("OmniSync")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
