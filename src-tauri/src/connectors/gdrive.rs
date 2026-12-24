@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -130,8 +130,9 @@ pub struct GDrive {
     /// One change-feed position per synced folder. Kept in memory only: after a restart the
     /// first scheduled run of each rule is a full listing.
     watch: Mutex<Vec<Watch>>,
-    /// Cached access token and when it stops being usable.
-    token: Mutex<Option<(String, Instant)>>,
+    /// Cached access token and when it stops being usable. Wall-clock time: `Instant` stands
+    /// still while the Mac sleeps, which made an hours-old token look fresh after waking.
+    token: Mutex<Option<(String, SystemTime)>>,
 }
 
 /// Turn a non-2xx response into an error that carries Google's explanation.
@@ -141,7 +142,20 @@ async fn check(resp: Response) -> Result<Response> {
     }
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
-    bail!("Google API {status}: {}", body.chars().take(500).collect::<String>())
+    bail!("Google API {status}: {}", explain(&body))
+}
+
+/// Google's own one-line explanation out of an error body, or the start of the body.
+fn explain(body: &str) -> String {
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let message = json.pointer("/error/message").or_else(|| json.get("error_description")).and_then(|m| m.as_str());
+    // The token endpoint's `error` code (`invalid_grant`, ...) is matched on by callers: keep it.
+    match (json.get("error").and_then(|e| e.as_str()), message) {
+        (Some(code), Some(m)) => format!("{code}: {m}"),
+        (Some(code), None) => code.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => body.chars().take(300).collect(),
+    }
 }
 
 /// Accept a bare folder ID or a pasted `https://drive.google.com/drive/folders/<id>?...` URL.
@@ -174,14 +188,14 @@ impl GDrive {
     async fn request_token(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
         let resp = check(self.http.post(TOKEN_URL).form(form).send().await?).await?;
         let tok: TokenResponse = resp.json().await?;
-        let expiry = Instant::now() + Duration::from_secs(tok.expires_in.saturating_sub(60));
+        let expiry = SystemTime::now() + Duration::from_secs(tok.expires_in.saturating_sub(60));
         *self.token.lock().await = Some((tok.access_token.clone(), expiry));
         Ok(tok)
     }
 
     async fn access_token(&self) -> Result<String> {
         if let Some((tok, expiry)) = &*self.token.lock().await {
-            if Instant::now() < *expiry {
+            if SystemTime::now() < *expiry {
                 return Ok(tok.clone());
             }
         }
@@ -473,6 +487,13 @@ mod tests {
         assert_eq!(parse_folder_id("1AbC_d-E"), "1AbC_d-E");
         assert_eq!(parse_folder_id(" https://drive.google.com/drive/folders/1AbC_d-E?usp=sharing "), "1AbC_d-E");
         assert_eq!(parse_folder_id("https://drive.google.com/drive/u/0/folders/1AbC_d-E/"), "1AbC_d-E");
+    }
+
+    #[test]
+    fn error_bodies_become_one_line() {
+        assert_eq!(explain(r#"{"error":{"code":401,"message":"Invalid Credentials","status":"UNAUTHENTICATED"}}"#), "Invalid Credentials");
+        assert_eq!(explain(r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#), "invalid_grant: Token has been expired or revoked.");
+        assert_eq!(explain("<html>502</html>"), "<html>502</html>");
     }
 
     #[test]
