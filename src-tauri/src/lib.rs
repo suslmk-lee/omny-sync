@@ -42,6 +42,8 @@ struct AppState {
     engine_problem: Mutex<Option<String>>,
     /// Deliveries put up for approval since the last notification about them.
     awaiting: std::sync::atomic::AtomicUsize,
+    /// Rules a manual sync just got through, for the scheduler to stop backing off on.
+    recovered: Mutex<std::collections::HashSet<i64>>,
     /// Held while sending to a destination, so nothing is ever sent twice at once.
     delivering: tokio::sync::Mutex<()>,
     http: reqwest::Client,
@@ -56,6 +58,7 @@ struct AppState {
 }
 
 /// What a sync reports when the server could not be reached at all.
+const BUSY: &str = "다른 작업이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.";
 const OFFLINE: &str = "인터넷에 연결되어 있지 않거나 저장소 서버가 응답하지 않습니다.";
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -275,7 +278,7 @@ fn forward(app: &AppHandle, event: Event, queue_for: Option<i64>) {
                 let _ = app.emit("overview-changed", ());
             }
             if was.is_none() && problem.is_some() {
-                notify(app, "전사를 진행할 수 없습니다", "NotebookLM 로그인이 필요합니다. OmniSync의 '처리' 메뉴에서 확인해 주세요.");
+                notify(app, "전사를 진행할 수 없습니다", "OmniSync의 '처리' 메뉴에서 전사 엔진 상태를 확인해 주세요.");
             }
         }
     }
@@ -292,14 +295,23 @@ where
 {
     let state = app.state::<AppState>();
     if state.syncing.swap(true, Ordering::SeqCst) {
-        return Err("다른 작업이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.".into());
+        return Err(BUSY.into());
     }
+    // Released on every way out, so a failure inside can't leave the app "busy" until restart.
+    struct Release<'a>(&'a AppHandle);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            let state = self.0.state::<AppState>();
+            *state.working.lock().unwrap() = None;
+            state.syncing.store(false, Ordering::SeqCst);
+            let _ = self.0.emit("sync-state", false);
+        }
+    }
+    let release = Release(app);
     let _ = app.emit("sync-state", true);
     log(app, "info", format!("{label} 시작"));
     let res = work.await.map_err(|e| if connectors::is_offline(&e) { OFFLINE.to_string() } else { err(e) });
-    *state.working.lock().unwrap() = None;
-    state.syncing.store(false, Ordering::SeqCst);
-    let _ = app.emit("sync-state", false);
+    drop(release);
     match &res {
         Ok(s) => log(
             app,
@@ -339,6 +351,9 @@ async fn run_rule(app: &AppHandle, rule: &SyncRule) -> Result<Summary, String> {
         Ok(s) if s.downloaded > 0 => record_run(app, rule.id, true, &format!("새 파일 {}개", s.downloaded)),
         Ok(_) => record_run(app, rule.id, true, "새 파일 없음"),
         Err(e) => record_run(app, rule.id, false, e),
+    }
+    if res.is_ok() {
+        state.recovered.lock().unwrap().insert(rule.id);
     }
     match &res {
         Ok(s) if s.downloaded > 0 || s.summarized > 0 => notify(app, &format!("{name} 동기화 완료"), &format!("새 파일 {}개 · 요약 {}건{}", s.downloaded, s.summarized, if s.failed > 0 { format!(" · 실패 {}건", s.failed) } else { String::new() })),
@@ -1057,6 +1072,8 @@ struct Schedule {
     /// The rule as of its last fully successful sync. While it is unchanged, a "no changes"
     /// answer from the connector is enough to skip the run.
     settled: Option<String>,
+    /// When the rule last ran in full, as opposed to being skipped for lack of changes.
+    full_at: SystemTime,
     /// Consecutive failed runs. Each one doubles the wait, so an expired login or a dead
     /// network isn't hammered every interval.
     failures: u32,
@@ -1080,7 +1097,7 @@ async fn scheduler(handle: AppHandle) {
         // The window checks for updates when it loads; this covers an app left running
         // for days. It only announces: installing is the user's call.
         if !cfg!(debug_assertions) && tick % 360 == 0 {
-            if let Ok(Some(info)) = find_update(&handle).await {
+            if let Ok(Ok(Some(info))) = tokio::time::timeout(Duration::from_secs(60), find_update(&handle)).await {
                 let _ = handle.emit("update-available", info);
             }
         }
@@ -1090,15 +1107,26 @@ async fn scheduler(handle: AppHandle) {
         schedules.retain(|id, _| rules.iter().any(|r| r.id == *id));
         for rule in rules.iter().filter(|r| r.enabled && r.interval_minutes > 0) {
             // A rule's first run comes on the first tick: a minute after launch, or after it is added.
-            let schedule = schedules.entry(rule.id).or_insert_with(|| Schedule { due: SystemTime::now(), settled: None, failures: 0 });
+            let schedule = schedules.entry(rule.id).or_insert_with(|| Schedule { due: SystemTime::now(), settled: None, failures: 0, full_at: SystemTime::UNIX_EPOCH });
+            let interval = Duration::from_secs(rule.interval_minutes * 60);
+            // A sync the user started went through: whatever made this rule back off is over.
+            if state.recovered.lock().unwrap().remove(&rule.id) && schedule.failures > 0 {
+                schedule.failures = 0;
+                schedule.due = schedule.due.min(SystemTime::now() + interval);
+            }
             // Busy with a manual sync or a NotebookLM job: look again next minute.
             if state.syncing.load(Ordering::SeqCst) || SystemTime::now() < schedule.due {
                 continue;
             }
-            let interval = Duration::from_secs(rule.interval_minutes * 60);
+            // An earlier rule in this round may have run for an hour: use the rule as it is now.
+            let Some(rule) = state.db.rule(rule.id).ok().filter(|r| r.enabled && r.interval_minutes > 0) else { continue };
+            let rule = &rule;
             schedule.due = SystemTime::now() + interval;
             let snapshot = serde_json::to_string(rule).ok();
-            if schedule.settled.is_some() && schedule.settled == snapshot {
+            // Every six hours a full run happens regardless: it brings back files deleted
+            // locally, which the source's change feed knows nothing about.
+            let recent = schedule.full_at.elapsed().is_ok_and(|d| d < Duration::from_secs(6 * 3600));
+            if recent && schedule.settled.is_some() && schedule.settled == snapshot {
                 if let Ok(conn) = connector(&state, rule.account_id) {
                     // On error fall through to a full sync, which reports the problem.
                     if matches!(conn.has_changes(&rule.folder_id).await, Ok(false)) {
@@ -1108,19 +1136,23 @@ async fn scheduler(handle: AppHandle) {
                     }
                 }
             }
-            let res = run_rule(&handle, rule).await;
-            match &res {
-                Ok(s) if s.failed == 0 => {
+            match run_rule(&handle, rule).await {
+                // Items that failed (a file too big to export, a recording NotebookLM rejects)
+                // are retried on the next regular run; they don't slow the rule down for the rest.
+                Ok(s) => {
                     schedule.failures = 0;
-                    schedule.settled = snapshot;
+                    schedule.full_at = SystemTime::now();
+                    schedule.settled = snapshot.filter(|_| s.failed == 0);
                 }
-                _ => {
+                // Something else got in first; not a failure.
+                Err(e) if e == BUSY => schedule.due = SystemTime::now() + Duration::from_secs(60),
+                Err(e) => {
                     schedule.failures += 1;
-                    schedule.settled = None; // retry in full next time
-                    let offline = res.as_ref().is_err_and(|e| e == OFFLINE);
+                    schedule.settled = None;
+                    let offline = e == OFFLINE;
                     let wait = retry_secs(rule.interval_minutes, schedule.failures, offline);
                     schedule.due = SystemTime::now() + Duration::from_secs(wait);
-                    let why = if offline { "연결이 돌아오는지" } else { "실패한 항목이 있어" };
+                    let why = if offline { "연결이 돌아오는지" } else { "동기화하지 못해" };
                     log(&handle, "info", format!("[{}] {why} 약 {}분 뒤 다시 확인합니다", rule.display_name(), wait.div_ceil(60)));
                 }
             }
@@ -1155,6 +1187,7 @@ pub fn run() {
                 working: Default::default(),
                 engine_problem: Default::default(),
                 awaiting: Default::default(),
+                recovered: Default::default(),
                 delivering: Default::default(),
                 // No overall read limit here: each send sets its own (Mate may take 90 seconds to answer).
                 http: reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().unwrap_or_default(),

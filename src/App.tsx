@@ -120,7 +120,7 @@ export default function App() {
           <Alert>{error}</Alert>
           {overview.engine_problem && page !== "processing" && (
             <div className="flex shrink-0 items-center justify-between gap-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-              <span>전사를 진행할 수 없습니다. NotebookLM 로그인이 필요한 것 같습니다.</span>
+              <span>전사를 진행할 수 없습니다. 전사 엔진(NotebookLM)의 설치와 로그인 상태를 확인해 주세요.</span>
               <button className={btnGhost + " !h-7 !px-2 !text-xs"} onClick={() => go("processing")}>처리에서 확인</button>
             </div>
           )}

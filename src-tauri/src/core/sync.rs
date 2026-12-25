@@ -48,6 +48,12 @@ pub fn job_for(audio: &Path, rule: &SyncRule, db: &Db) -> Option<Job> {
     (job.transcript || job.summary || job.title).then_some(job)
 }
 
+/// False while a recording that failed before is still waiting out its retry delay.
+fn retry_due(db: &Db, audio: &Path) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    db.recording(audio).is_ok_and(|r| r.retry_at.is_none_or(|at| now >= at))
+}
+
 /// What the engine reports while it runs; the app turns these into UI events.
 pub enum Event<'a> {
     Info(String),
@@ -208,7 +214,7 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
         if !needs_download(prev.as_ref(), file, &dest, rule.keep_deleted) {
             sum.skipped += 1;
             if dest.exists() {
-                jobs.extend(job_for(&dest, rule, db));
+                jobs.extend(job_for(&dest, rule, db).filter(|_| retry_due(db, &dest)));
             }
             continue;
         }
@@ -312,7 +318,7 @@ pub async fn run_jobs(db: &Db, rule: &SyncRule, prompt: &str, jobs: &[Job], emit
             }
             Err(e) => {
                 sum.failed += 1;
-                let _ = db.set_error(&job.audio, Some(&format!("{e:#}")));
+                let _ = db.set_failure(&job.audio, &format!("{e:#}"));
                 emit(Event::Error(format!("{what} 실패: {name} :: {e:#}")));
             }
         }

@@ -50,6 +50,10 @@ pub struct Recording {
     pub title_user: Option<String>,
     /// Why the last transcription/summary attempt failed, if it did.
     pub error: Option<String>,
+    /// Unix time before which the app won't retry this recording by itself. Each failure
+    /// doubles the wait (30 minutes up to a day), so one that NotebookLM keeps rejecting
+    /// isn't uploaded again on every sync.
+    pub retry_at: Option<i64>,
 }
 
 impl Recording {
@@ -61,7 +65,7 @@ impl Recording {
 pub struct Db(Mutex<Connection>);
 
 /// Schema version this build reads and writes (`PRAGMA user_version`).
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
 
 /// Somewhere results are sent to. Its secret (webhook URL, password) lives in the OS keychain.
 #[derive(Clone, Serialize)]
@@ -220,6 +224,11 @@ impl Db {
             // Version 3: a destination's answer to a successful send is kept with the delivery.
             conn.execute_batch("BEGIN; ALTER TABLE deliveries ADD COLUMN note TEXT; PRAGMA user_version = 3; COMMIT;").context("데이터 구조 변경 실패")?;
         }
+        if version < 4 {
+            // Version 4: how often and when a recording last failed, to space out its retries.
+            conn.execute_batch("BEGIN; ALTER TABLE recordings ADD COLUMN failures INTEGER NOT NULL DEFAULT 0; ALTER TABLE recordings ADD COLUMN failed_at INTEGER; PRAGMA user_version = 4; COMMIT;")
+                .context("데이터 구조 변경 실패")?;
+        }
         // A send that was cut off (crash, quit) may or may not have gone out. Don't guess:
         // leave it for the user to look at instead of sending it again.
         conn.execute("UPDATE deliveries SET status = 'unknown', last_error = '전송 도중 앱이 종료되어 결과를 알 수 없습니다' WHERE status = 'sending'", [])?;
@@ -343,9 +352,9 @@ impl Db {
     pub fn recording(&self, local_path: &Path) -> Result<Recording> {
         Ok(self.0.lock().unwrap()
             .query_row(
-                "SELECT title_ai, title_user, error FROM recordings WHERE local_path = ?1",
+                "SELECT title_ai, title_user, error, failed_at + MIN(86400, 1800 * (1 << MIN(failures - 1, 6))) FROM recordings WHERE local_path = ?1",
                 params![local_path.to_string_lossy()],
-                |r| Ok(Recording { title_ai: r.get(0)?, title_user: r.get(1)?, error: r.get(2)? }),
+                |r| Ok(Recording { title_ai: r.get(0)?, title_user: r.get(1)?, error: r.get(2)?, retry_at: r.get(3)? }),
             )
             .optional()?
             .unwrap_or_default())
@@ -369,7 +378,19 @@ impl Db {
     }
 
     pub fn set_error(&self, local_path: &Path, error: Option<&str>) -> Result<()> {
-        self.set_recording("error", local_path, error)
+        self.set_recording("error", local_path, error)?;
+        if error.is_none() {
+            self.0.lock().unwrap().execute("UPDATE recordings SET failures = 0, failed_at = NULL WHERE local_path = ?1", params![local_path.to_string_lossy()])?;
+        }
+        Ok(())
+    }
+
+    /// The recording itself could not be processed (as opposed to the engine being
+    /// unreachable): `error` is why. Pushes its next automatic retry further out.
+    pub fn set_failure(&self, local_path: &Path, error: &str) -> Result<()> {
+        self.set_recording("error", local_path, Some(error))?;
+        self.0.lock().unwrap().execute("UPDATE recordings SET failures = failures + 1, failed_at = unixepoch() WHERE local_path = ?1", params![local_path.to_string_lossy()])?;
+        Ok(())
     }
 
     // ---- Activity log --------------------------------------------------------------------
@@ -548,6 +569,17 @@ mod tests {
         }
         let log = db.activity(5000).unwrap();
         assert_eq!((log.len(), log.last().unwrap().message.as_str()), (2000, "m2004"));
+
+        // A recording that fails waits longer before each automatic retry; success clears that.
+        let rec = Path::new("/v/retry.m4a");
+        db.set_error(rec, Some("엔진 연결 실패")).unwrap();
+        assert_eq!(db.recording(rec).unwrap().retry_at, None);
+        db.set_failure(rec, "거부됨").unwrap();
+        let first = db.recording(rec).unwrap().retry_at.unwrap();
+        db.set_failure(rec, "거부됨").unwrap();
+        assert!(db.recording(rec).unwrap().retry_at.unwrap() >= first + 1800);
+        db.set_error(rec, None).unwrap();
+        assert_eq!(db.recording(rec).unwrap().retry_at, None);
 
         // Deliveries: one per (destination, recording), and an interrupted send is never retried blindly.
         let dest = db.save_destination(&Destination { id: 0, kind: "slack".into(), name: "팀 채널".into(), enabled: true, config: "{}".into() }).unwrap();
