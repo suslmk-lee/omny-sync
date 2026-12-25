@@ -12,6 +12,7 @@
     "windows": [
       {
         "title": "OmniSync",
+        "create": false,
         "width": 1100,
         "height": 820,
         "minWidth": 940,

@@ -1178,11 +1178,6 @@ pub fn run() {
         // Started at login, the app goes straight to the menu bar without opening its window.
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .setup(|app| {
-            if std::env::args().any(|a| a == "--hidden") {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            }
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db = match db::Db::open(&dir.join("omni-sync.db")) {
@@ -1191,9 +1186,6 @@ pub fn run() {
                 Err(e) => {
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                     tracing::error!("데이터를 열 수 없음: {e:#}");
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.destroy();
-                    }
                     let handle = app.handle().clone();
                     app.dialog()
                         .message(format!("저장된 데이터를 열 수 없어 OmniSync를 시작하지 못했습니다.\n\n{e:#}\n\n데이터 위치: {}", dir.display()))
@@ -1220,6 +1212,10 @@ pub fn run() {
                 update: Default::default(),
                 update_item: update_item.clone(),
             });
+            // The window is made here, not from the config: its first calls need the state above.
+            // Started at login (--hidden), the app stays in the menu bar until asked for.
+            let hidden = std::env::args().any(|a| a == "--hidden");
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?.visible(!hidden).build()?;
 
             let menu = Menu::with_items(
                 app,
