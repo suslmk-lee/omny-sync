@@ -82,7 +82,7 @@ export default function Processing() {
         <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-600">
           <li>'소스'의 규칙마다 <b>음성 자동 전사</b>와 <b>요약 생성</b>을 켜고 끕니다.</li>
           <li>결과는 음성 옆에 <code>파일명.m4a.txt</code>, <code>파일명.m4a.summary.md</code>로 저장됩니다.</li>
-          <li>실패한 녹음은 다음 동기화 때 다시 시도하고, 보관함에서 바로 다시 시도할 수도 있습니다.</li>
+          <li>실패한 녹음은 30분 뒤부터 간격을 늘려 가며 다시 시도하고, 보관함에서 바로 다시 시도할 수도 있습니다.</li>
         </ul>
       </section>
     </>
