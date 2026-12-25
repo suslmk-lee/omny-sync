@@ -24,7 +24,7 @@ export type Provider = {
   picker: "remote" | "local" | "none";
 };
 export type Account = { id: number; provider: string; label: string; connected: boolean; identity: string | null; configured: boolean; rules: number };
-export type Overview = { syncing: boolean; engine_problem: string | null; providers: Provider[]; accounts: Account[]; rules: Rule[] };
+export type Overview = { syncing: boolean; engine_problem: string | null; providers: Provider[]; accounts: Account[]; rules: Rule[]; last_runs: Record<number, { at: number; ok: boolean; text: string }> };
 export type Progress = { current: number; total: number; name: string };
 export type Page = "library" | "sources" | "processing" | "export" | "settings";
 

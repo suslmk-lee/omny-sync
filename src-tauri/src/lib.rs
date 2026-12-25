@@ -115,7 +115,16 @@ struct Overview {
     engine_problem: Option<String>,
     providers: Vec<Provider>,
     accounts: Vec<AccountView>,
+    /// How each rule's latest run went, by rule id: `{at, ok, text}`.
+    last_runs: HashMap<i64, serde_json::Value>,
     rules: Vec<SyncRule>,
+}
+
+/// Remember how a rule's latest run (or check) went, for the rule list.
+fn record_run(app: &AppHandle, rule_id: i64, ok: bool, text: &str) {
+    let at = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _ = app.state::<AppState>().db.set_setting(&format!("last_run:{rule_id}"), &serde_json::json!({ "at": at, "ok": ok, "text": text }).to_string());
+    let _ = app.emit("overview-changed", ());
 }
 
 /// Everything the window needs to draw sources and rules.
@@ -141,6 +150,7 @@ fn get_overview(state: State<AppState>) -> Result<Overview, String> {
         engine_problem: state.engine_problem.lock().unwrap().clone(),
         providers: connectors::providers(),
         accounts,
+        last_runs: rules.iter().filter_map(|r| Some((r.id, serde_json::from_str(&state.db.get_setting(&format!("last_run:{}", r.id)).ok()??).ok()?))).collect(),
         rules,
     })
 }
@@ -324,6 +334,12 @@ async fn run_rule(app: &AppHandle, rule: &SyncRule) -> Result<Summary, String> {
     .await;
     flush_deliveries(app).await;
     let name = rule.display_name();
+    match &res {
+        Ok(s) if s.failed > 0 => record_run(app, rule.id, false, &format!("새 파일 {}개 · 실패 {}건", s.downloaded, s.failed)),
+        Ok(s) if s.downloaded > 0 => record_run(app, rule.id, true, &format!("새 파일 {}개", s.downloaded)),
+        Ok(_) => record_run(app, rule.id, true, "새 파일 없음"),
+        Err(e) => record_run(app, rule.id, false, e),
+    }
     match &res {
         Ok(s) if s.downloaded > 0 || s.summarized > 0 => notify(app, &format!("{name} 동기화 완료"), &format!("새 파일 {}개 · 요약 {}건{}", s.downloaded, s.summarized, if s.failed > 0 { format!(" · 실패 {}건", s.failed) } else { String::new() })),
         Err(e) if e.contains(connectors::gdrive::EXPIRED) => {
@@ -1063,6 +1079,7 @@ async fn scheduler(handle: AppHandle) {
                     // On error fall through to a full sync, which reports the problem.
                     if matches!(conn.has_changes(&rule.folder_id).await, Ok(false)) {
                         tracing::debug!("no remote changes, skipping scheduled sync of rule {}", rule.id);
+                        record_run(&handle, rule.id, true, "새 파일 없음");
                         continue;
                     }
                 }

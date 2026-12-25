@@ -5,6 +5,11 @@ import { Alert, Confirm, Dot, Field, small } from "./bits";
 import { Account, Overview, Provider, Rule, ruleName } from "./types";
 import { btn, btnGhost, card, input } from "./ui";
 
+const when = (secs: number) => {
+  const d = new Date(secs * 1000);
+  const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toDateString() === new Date().toDateString() ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
+};
 const toList = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
 
 const newRule = (accountId: number): Rule => ({
@@ -335,6 +340,7 @@ export default function Sources({ overview, syncing, refresh, onSync }: { overvi
               r.filter.extensions.length ? r.filter.extensions.join(", ") : "",
               r.transcribe ? (r.summarize ? "전사 · 요약" : "전사") : "",
             ].filter(Boolean);
+            const last = overview.last_runs[r.id];
             return (
               <li key={r.id} className={"flex items-center gap-3 py-3 first:pt-0 last:pb-0" + (r.enabled ? "" : " opacity-60")}>
                 <input
@@ -350,6 +356,11 @@ export default function Sources({ overview, syncing, refresh, onSync }: { overvi
                     {p?.name ?? "계정 없음"}{a?.identity ? ` (${a.identity})` : ""} → {r.local_path}
                   </p>
                   <p className="mt-0.5 truncate text-xs text-slate-500">{tags.join(" · ")}</p>
+                  {last && (
+                    <p className={"mt-0.5 truncate text-xs " + (last.ok ? "text-slate-500" : "text-red-600")} title={last.text}>
+                      마지막 동기화 {when(last.at)} · {last.text}
+                    </p>
+                  )}
                 </div>
                 <button className={small} disabled={syncing || !a?.connected} title={a?.connected ? "" : "계정이 연결되지 않았습니다"} onClick={() => onSync(r.id)}>동기화</button>
                 <button className={small} onClick={() => setEditing(r)}>편집</button>
