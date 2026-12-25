@@ -333,8 +333,12 @@ impl Db {
     pub fn move_path(&self, from: &Path, to: &Path) -> Result<()> {
         let conn = self.0.lock().unwrap();
         let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
-        conn.execute("UPDATE OR REPLACE recordings SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
-        conn.execute("UPDATE OR IGNORE deliveries SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
+        // Nothing is at `to` any more (the caller checked): what the app still holds about
+        // that path is about a file that is gone.
+        conn.execute("DELETE FROM recordings WHERE local_path = ?1", params![to])?;
+        conn.execute("DELETE FROM deliveries WHERE local_path = ?1", params![to])?;
+        conn.execute("UPDATE recordings SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
+        conn.execute("UPDATE deliveries SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
         Ok(())
     }
 

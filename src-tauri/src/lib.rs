@@ -249,7 +249,9 @@ fn delete_rule(state: State<AppState>, id: i64) -> Result<(), String> {
     if state.syncing.load(Ordering::SeqCst) {
         return Err("동기화가 끝난 뒤 다시 시도해 주세요.".into());
     }
-    state.db.delete_rule(id).map_err(err)
+    state.db.delete_rule(id).map_err(err)?;
+    // Rule ids are reused; the next rule with this one must not inherit its last result.
+    state.db.set_setting(&format!("last_run:{id}"), "").map_err(err)
 }
 
 // ---- Syncing -----------------------------------------------------------------------------
@@ -350,9 +352,10 @@ async fn run_rule(app: &AppHandle, rule: &SyncRule) -> Result<Summary, String> {
         Ok(s) if s.failed > 0 => record_run(app, rule.id, false, &format!("새 파일 {}개 · 실패 {}건", s.downloaded, s.failed)),
         Ok(s) if s.downloaded > 0 => record_run(app, rule.id, true, &format!("새 파일 {}개", s.downloaded)),
         Ok(_) => record_run(app, rule.id, true, "새 파일 없음"),
+        Err(e) if e == BUSY => {} // says nothing about the rule
         Err(e) => record_run(app, rule.id, false, e),
     }
-    if res.is_ok() {
+    if res.as_ref().is_ok_and(|s| s.failed == 0) {
         state.recovered.lock().unwrap().insert(rule.id);
     }
     match &res {
@@ -1118,6 +1121,10 @@ async fn scheduler(handle: AppHandle) {
                 schedule.failures = 0;
                 schedule.due = schedule.due.min(SystemTime::now() + interval);
             }
+            // The clock was set back a long way: don't wait for a time that is now far off.
+            if schedule.due.duration_since(SystemTime::now()).is_ok_and(|d| d > Duration::from_secs(7 * 3600) + interval) {
+                schedule.due = SystemTime::now();
+            }
             // Busy with a manual sync or a NotebookLM job: look again next minute.
             if state.syncing.load(Ordering::SeqCst) || SystemTime::now() < schedule.due {
                 continue;
@@ -1145,13 +1152,28 @@ async fn scheduler(handle: AppHandle) {
             match run_rule(&handle, rule).await {
                 // Items that failed (a file too big to export, a recording NotebookLM rejects)
                 // are retried on the next regular run; they don't slow the rule down for the rest.
-                Ok(s) => {
+                // The rule is settled only when nothing is left to retry: a recording waiting
+                // out its delay needs the next run even if the source reports no changes.
+                Ok(s) if s.failed == 0 => {
                     schedule.failures = 0;
                     schedule.full_at = SystemTime::now();
-                    schedule.settled = snapshot.filter(|_| s.failed == 0);
+                    schedule.settled = snapshot.filter(|_| s.deferred == 0);
                 }
-                // Something else got in first; not a failure.
-                Err(e) if e == BUSY => schedule.due = SystemTime::now() + Duration::from_secs(60),
+                // Some items failed (a file too big to export, NotebookLM unreachable). The
+                // rule keeps running, at most an hour apart, so new files still arrive soon
+                // without the same failure being logged every few minutes.
+                Ok(_) => {
+                    schedule.failures += 1;
+                    schedule.full_at = SystemTime::now();
+                    schedule.settled = None;
+                    schedule.due = SystemTime::now() + Duration::from_secs(retry_secs(rule.interval_minutes, schedule.failures, false).min(3600).max(interval.as_secs()));
+                }
+                // Something else got in first; not a failure. The change feed may have been
+                // read already, so the next run must be a full one.
+                Err(e) if e == BUSY => {
+                    schedule.settled = None;
+                    schedule.due = SystemTime::now() + Duration::from_secs(60);
+                }
                 Err(e) => {
                     schedule.failures += 1;
                     schedule.settled = None;

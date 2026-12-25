@@ -22,6 +22,8 @@ pub struct Summary {
     pub failed: usize,
     pub transcribed: usize,
     pub summarized: usize,
+    /// Recordings that failed before and are waiting out their retry delay.
+    pub deferred: usize,
 }
 
 /// NotebookLM work still owed for one recording that is on disk.
@@ -74,8 +76,12 @@ fn tag(id: &str) -> String {
     if id.len() <= 40 {
         return id;
     }
-    // FNV-1a: the same in every build, unlike std's hasher.
-    format!("{:016x}", id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+    format!("{:016x}", fnv(&id))
+}
+
+/// FNV-1a: the same in every build, unlike std's hasher.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// Local path (relative to the rule's folder) for each file, sanitized and collision-free.
@@ -128,8 +134,11 @@ fn relocate(db: &Db, from: &Path, to: &Path) -> bool {
         return false;
     }
     if is_audio(from) {
-        let _ = std::fs::rename(transcript_path(from), transcript_path(to));
-        let _ = std::fs::rename(summary_path(from), summary_path(to));
+        // What sits at the new name belongs to some earlier file: replace it, or clear it.
+        for (old, new) in [(transcript_path(from), transcript_path(to)), (summary_path(from), summary_path(to))] {
+            let _ = std::fs::remove_file(&new);
+            let _ = std::fs::rename(old, new);
+        }
     }
     let _ = db.move_path(from, to);
     true
@@ -184,6 +193,24 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
     let total = files.len();
     emit(Event::Info(format!("대상 파일 {total}개")));
 
+    // Same version, new place (renamed or moved remotely, or the rule's folder or layout
+    // changed): move what we have instead of downloading and transcribing it again. All
+    // moves come before any download, so nothing is written over a file that is about to move.
+    let other_roots: Vec<PathBuf> = db.rules()?.into_iter().filter(|r| r.id != rule.id).map(|r| PathBuf::from(r.local_path.trim())).filter(|p| !p.as_os_str().is_empty()).collect();
+    for (file, rel) in files.iter().zip(&paths) {
+        let dest = root.join(rel);
+        let Some(p) = previous.get(&file.id) else { continue };
+        let from = PathBuf::from(&p.local_path);
+        // A file sitting in another rule's folder is that rule's now.
+        let movable = p.md5 == file.md5 && p.modified_time == file.modified_time && from != dest && !dest.exists() && !other_roots.iter().any(|r| from.starts_with(r));
+        if movable && relocate(db, &from, &dest) {
+            let record = Download { md5: file.md5.clone(), modified_time: file.modified_time.clone(), local_path: dest.to_string_lossy().into_owned() };
+            db.record_download(rule.id, &file.id, &record)?;
+            emit(Event::Info(format!("위치 변경 반영: {}", rel.display())));
+            previous.insert(file.id.clone(), record);
+        }
+    }
+
     let mut sum = Summary::default();
     // Recordings on disk that still lack a transcript or summary: fresh downloads, earlier
     // failures, and files downloaded before the options were switched on.
@@ -194,15 +221,6 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
         let record = Download { md5: file.md5.clone(), modified_time: file.modified_time.clone(), local_path: dest.to_string_lossy().into_owned() };
         let mut prev = previous.remove(&file.id);
         match &prev {
-            // Same version, new place (renamed remotely, or the rule's folder or layout
-            // changed): move what we have instead of downloading and transcribing it again.
-            Some(p) if p.md5 == file.md5 && p.modified_time == file.modified_time && Path::new(&p.local_path) != dest && !dest.exists() => {
-                if relocate(db, Path::new(&p.local_path), &dest) {
-                    db.record_download(rule.id, &file.id, &record)?;
-                    emit(Event::Info(format!("이름 변경 반영: {}", rel.display())));
-                    prev = Some(record.clone());
-                }
-            }
             // No record but the file is already here (the rule was deleted and made again,
             // or points at a folder synced before): take it as ours, results and all.
             None if file.size.is_some() && dest.metadata().is_ok_and(|m| Some(m.len()) == file.size) => {
@@ -214,13 +232,18 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
         if !needs_download(prev.as_ref(), file, &dest, rule.keep_deleted) {
             sum.skipped += 1;
             if dest.exists() {
-                jobs.extend(job_for(&dest, rule, db).filter(|_| retry_due(db, &dest)));
+                match job_for(&dest, rule, db) {
+                    Some(job) if retry_due(db, &dest) => jobs.push(job),
+                    Some(_) => sum.deferred += 1,
+                    None => {}
+                }
             }
             continue;
         }
         // Download next to the target and rename, so an interrupted run never leaves a
         // truncated file under the real name (or destroys the previous good copy).
-        let tmp = dest.with_file_name(format!(".{}{PARTIAL}", dest.file_name().unwrap_or_default().to_string_lossy()));
+        // Named by digest, so a long file name isn't pushed over the filesystem's limit.
+        let tmp = dest.with_file_name(format!(".{:016x}{PARTIAL}", fnv(&dest.file_name().unwrap_or_default().to_string_lossy())));
         let res: Result<()> = async {
             if let Some(dir) = dest.parent() {
                 tokio::fs::create_dir_all(dir).await?;

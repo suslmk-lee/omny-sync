@@ -114,7 +114,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
   const file = files?.find((f) => keyOf(f) === selected) ?? null;
   // Open on the newest file instead of an empty pane (also when the selected one disappears).
   useEffect(() => {
-    if (files?.length && !file) pick(files[0]);
+    if (files?.length && !file) pick(shown[0] ?? files[0]);
   }, [files]);
   const rules = [...new Map((files ?? []).map((f) => [f.rule_id, f.rule_name])).entries()];
   // What can be shown for this file, and under which reader kind.
