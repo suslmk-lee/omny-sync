@@ -126,8 +126,14 @@ async fn run(cli: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let child = Command::new(cli).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
     let out = tokio::time::timeout(timeout, child).await.context("notebooklm 응답 시간 초과")??;
     if !out.status.success() {
-        let msg = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-        bail!("notebooklm {}: {}", args[0], msg.trim().chars().take(300).collect::<String>());
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // With --json the reason is a field of the answer; otherwise it is the last line
+        // printed (above it is the tool's own trace).
+        let json: Value = serde_json::from_str(&stdout).unwrap_or_default();
+        let field = ["/error/message", "/error", "/message", "/detail"].iter().find_map(|p| json.pointer(p)?.as_str());
+        let last_line = |text: &'_ str| text.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
+        let last = field.map(str::to_owned).or_else(|| last_line(&stderr)).or_else(|| last_line(&stdout)).unwrap_or_else(|| "이유를 알리지 않고 실패했습니다".into());
+        bail!("NotebookLM 도구 오류 ({}): {}", args[0], last.chars().take(200).collect::<String>());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

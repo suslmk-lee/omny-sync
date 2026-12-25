@@ -131,7 +131,7 @@ fn record_run(app: &AppHandle, rule_id: i64, ok: bool, text: &str) {
 }
 
 /// Everything the window needs to draw sources and rules.
-#[tauri::command]
+#[tauri::command(async)] // off the main thread: reads the keychain, which may prompt
 fn get_overview(state: State<AppState>) -> Result<Overview, String> {
     // The window's first call: seeing this in the log means the UI loaded and can reach us.
     static READY: std::sync::Once = std::sync::Once::new();
@@ -680,7 +680,7 @@ struct DestinationInput {
     config: deliver::Config,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_destinations(state: State<AppState>) -> Result<Vec<DestinationView>, String> {
     Ok(state
         .db
@@ -920,8 +920,12 @@ fn api_token(renew: bool) -> anyhow::Result<String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let entry = keyring::Entry::new("omni-sync", "api-token")?;
     if !renew {
-        if let Ok(token) = entry.get_password() {
-            return Ok(token);
+        match entry.get_password() {
+            Ok(token) => return Ok(token),
+            Err(keyring::Error::NoEntry) => {}
+            // A locked keychain or a declined prompt: making a new token here would quietly
+            // lock out every program that uses the current one.
+            Err(e) => anyhow::bail!("키체인에서 API 토큰을 읽지 못했습니다: {e}"),
         }
     }
     let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
@@ -959,7 +963,7 @@ async fn apply_api(app: &AppHandle) -> ApiStatus {
     status
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_api(state: State<AppState>) -> ApiStatus {
     let settings = api_settings(&state.db);
     let running = state.api_stop.lock().unwrap().is_some();
@@ -1126,7 +1130,9 @@ async fn scheduler(handle: AppHandle) {
             // Every six hours a full run happens regardless: it brings back files deleted
             // locally, which the source's change feed knows nothing about.
             let recent = schedule.full_at.elapsed().is_ok_and(|d| d < Duration::from_secs(6 * 3600));
-            if recent && schedule.settled.is_some() && schedule.settled == snapshot {
+            // Two rules on one folder share its change feed, and the first to ask uses it up.
+            let shared = rules.iter().any(|r| r.id != rule.id && r.account_id == rule.account_id && r.folder_id.trim() == rule.folder_id.trim());
+            if recent && !shared && schedule.settled.is_some() && schedule.settled == snapshot {
                 if let Ok(conn) = connector(&state, rule.account_id) {
                     // On error fall through to a full sync, which reports the problem.
                     if matches!(conn.has_changes(&rule.folder_id).await, Ok(false)) {
@@ -1179,9 +1185,27 @@ pub fn run() {
             }
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            let db = match db::Db::open(&dir.join("omni-sync.db")) {
+                Ok(db) => db,
+                // Without its data the app can't do anything; say why instead of just not appearing.
+                Err(e) => {
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    tracing::error!("데이터를 열 수 없음: {e:#}");
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.destroy();
+                    }
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(format!("저장된 데이터를 열 수 없어 OmniSync를 시작하지 못했습니다.\n\n{e:#}\n\n데이터 위치: {}", dir.display()))
+                        .title("OmniSync")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+            };
             let update_item = MenuItem::with_id(app, "update", "업데이트 확인…", true, None::<&str>)?;
             app.manage(AppState {
-                db: Arc::new(db::Db::open(&dir.join("omni-sync.db"))?),
+                db: Arc::new(db),
                 connectors: Default::default(),
                 syncing: AtomicBool::new(false),
                 working: Default::default(),

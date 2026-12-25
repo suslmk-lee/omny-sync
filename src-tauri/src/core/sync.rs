@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use super::transcribe::{is_audio, summary_path, transcript_path, Transcriber};
@@ -169,7 +169,7 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
         bail!("대상 폴더 ID와 로컬 저장 경로를 먼저 설정해 주세요");
     }
     let root = PathBuf::from(rule.local_path.trim());
-    tokio::fs::create_dir_all(&root).await?;
+    tokio::fs::create_dir_all(&root).await.with_context(|| format!("저장 폴더를 쓸 수 없습니다 ({}). 드라이브가 연결되어 있는지, 폴더 권한이 있는지 확인해 주세요", root.display()))?;
 
     sweep_partials(&root);
 
