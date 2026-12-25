@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::models::SyncRule;
 
 /// What was downloaded for one remote file under one rule.
+#[derive(Clone)]
 pub struct Download {
     pub md5: Option<String>,
     pub modified_time: String,
@@ -319,6 +320,15 @@ impl Db {
         Ok(())
     }
 
+    /// A downloaded file moved: its title and delivery history follow it.
+    pub fn move_path(&self, from: &Path, to: &Path) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        conn.execute("UPDATE OR REPLACE recordings SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
+        conn.execute("UPDATE OR IGNORE deliveries SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
+        Ok(())
+    }
+
     /// The download record behind a local file, if the app downloaded it.
     pub fn item_for(&self, local_path: &Path) -> Result<Option<ItemRef>> {
         Ok(self.0.lock().unwrap()
@@ -432,11 +442,19 @@ impl Db {
 
     /// Make sure a delivery exists for this pair and return its id. An existing one is left
     /// exactly as it is, whatever its status: that is the duplicate protection.
-    pub fn queue_delivery(&self, destination_id: i64, local_path: &Path) -> Result<i64> {
+    /// Returns the delivery's id and whether it was newly queued (false: it already existed).
+    pub fn queue_delivery(&self, destination_id: i64, local_path: &Path) -> Result<(i64, bool)> {
         let conn = self.0.lock().unwrap();
         let path = local_path.to_string_lossy();
-        conn.execute("INSERT OR IGNORE INTO deliveries (destination_id, local_path, status) VALUES (?1, ?2, 'pending')", params![destination_id, path])?;
-        Ok(conn.query_row("SELECT id FROM deliveries WHERE destination_id = ?1 AND local_path = ?2", params![destination_id, path], |r| r.get(0))?)
+        let new = conn.execute("INSERT OR IGNORE INTO deliveries (destination_id, local_path, status) VALUES (?1, ?2, 'pending')", params![destination_id, path])? > 0;
+        Ok((conn.query_row("SELECT id FROM deliveries WHERE destination_id = ?1 AND local_path = ?2", params![destination_id, path], |r| r.get(0))?, new))
+    }
+
+    /// Stop offering a destination's waiting deliveries. They stay in the history, where each
+    /// can still be sent by hand.
+    pub fn skip_pending(&self, destination_id: i64) -> Result<()> {
+        self.0.lock().unwrap().execute("UPDATE deliveries SET status = 'skipped', updated_at = unixepoch() WHERE destination_id = ?1 AND status = 'pending'", params![destination_id])?;
+        Ok(())
     }
 
     /// Record how a delivery stands now. `attempted` counts a send attempt.
@@ -533,17 +551,22 @@ mod tests {
 
         // Deliveries: one per (destination, recording), and an interrupted send is never retried blindly.
         let dest = db.save_destination(&Destination { id: 0, kind: "slack".into(), name: "팀 채널".into(), enabled: true, config: "{}".into() }).unwrap();
-        let a = db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap();
+        let (a, new) = db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap();
+        assert!(new);
         db.set_delivery(a, "sent", None, true).unwrap();
-        assert_eq!(db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap(), a); // same row, still sent
+        assert_eq!(db.queue_delivery(dest, Path::new("/v/a.m4a")).unwrap(), (a, false)); // same row, still sent
         db.set_delivery_note(a, Some("자동 분류 → 프로젝트 A")).unwrap();
         let sent = db.delivery(a).unwrap();
         assert_eq!((sent.status.as_str(), sent.attempts, sent.sent_at.is_some(), sent.note.as_deref()), ("sent", 1, true, Some("자동 분류 → 프로젝트 A")));
-        let b = db.queue_delivery(dest, Path::new("/v/b.m4a")).unwrap();
+        let b = db.queue_delivery(dest, Path::new("/v/b.m4a")).unwrap().0;
         db.set_delivery(b, "sending", None, false).unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.delivery(b).unwrap().status, "unknown");
+        // Turning a destination automatic leaves what was waiting unsent.
+        let c = db.queue_delivery(dest, Path::new("/v/c.m4a")).unwrap().0;
+        db.skip_pending(dest).unwrap();
+        assert_eq!((db.delivery(c).unwrap().status.as_str(), db.delivery(a).unwrap().status.as_str()), ("skipped", "sent"));
         db.delete_destination(dest).unwrap();
         assert!(db.deliveries(10).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();

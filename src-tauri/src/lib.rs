@@ -524,6 +524,16 @@ fn destination_secret(id: i64) -> anyhow::Result<keyring::Entry> {
     Ok(keyring::Entry::new("omni-sync", &format!("destination:{id}"))?)
 }
 
+/// The destination's webhook address, password or token from the keychain.
+fn read_secret(dest: &db::Destination, config: &deliver::Config) -> anyhow::Result<String> {
+    match destination_secret(dest.id)?.get_password() {
+        Ok(secret) => Ok(secret),
+        // A mail server that takes mail without signing in has no password to keep.
+        Err(keyring::Error::NoEntry) if dest.kind == "email" && config.username.trim().is_empty() => Ok(String::new()),
+        Err(_) => anyhow::bail!("저장된 접속 정보를 읽을 수 없습니다. 전송 대상을 다시 저장해 주세요."),
+    }
+}
+
 /// What would be sent about a recording right now.
 fn message_for(state: &AppState, audio: &Path, include_transcript: bool) -> anyhow::Result<deliver::Message> {
     let read = |path: PathBuf| std::fs::read_to_string(path).ok().filter(|t| !t.trim().is_empty());
@@ -549,7 +559,8 @@ fn queue_deliveries(app: &AppHandle, rule_id: i64, audio: &Path) {
     let state = app.state::<AppState>();
     for dest in state.db.destinations().unwrap_or_default() {
         let config = deliver::Config::parse(&dest.config);
-        if dest.enabled && config.covers(rule_id) && state.db.queue_delivery(dest.id, audio).is_ok() && !config.auto {
+        // Only a newly queued delivery waits for approval; one already sent or declined stays as it is.
+        if dest.enabled && config.covers(rule_id) && state.db.queue_delivery(dest.id, audio).is_ok_and(|(_, new)| new) && !config.auto {
             state.awaiting.fetch_add(1, Ordering::SeqCst);
             log(app, "info", format!("전송 승인 대기 :: {} → {}", audio.file_name().unwrap_or_default().to_string_lossy(), dest.name));
         }
@@ -564,10 +575,18 @@ fn wants_transcript(kind: &str, config: &deliver::Config) -> bool {
 }
 
 /// Send one delivery and record the outcome.
-async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
+/// `by_user` is false for the automatic flush, which works from a list read earlier: by
+/// the time its turn comes the user may have sent or declined the delivery already.
+async fn send_one(app: &AppHandle, id: i64, by_user: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _one_at_a_time = state.delivering.lock().await;
     let delivery = state.db.delivery(id).map_err(err)?;
+    if !by_user && !matches!(delivery.status.as_str(), "pending" | "failed") {
+        return Ok(());
+    }
+    if delivery.status == "sending" {
+        return Err("이미 보내는 중입니다".into());
+    }
     let dest = state.db.destination(delivery.destination_id).map_err(err)?;
     if !dest.enabled {
         return Err(format!("전송 대상 '{}'이(가) 꺼져 있습니다", dest.name));
@@ -577,7 +596,7 @@ async fn send_one(app: &AppHandle, id: i64) -> Result<(), String> {
     let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
 
     let prepared = message_for(&state, &audio, wants_transcript(&dest.kind, &config))
-        .and_then(|msg| Ok((msg, destination_secret(dest.id)?.get_password().map_err(|_| anyhow::anyhow!("저장된 접속 정보를 읽을 수 없습니다. 전송 대상을 다시 저장해 주세요."))?)));
+        .and_then(|msg| Ok((msg, read_secret(&dest, &config)?)));
     let result = match prepared {
         Err(e) => Err(deliver::SendError { permanent: true, message: format!("{e:#}") }),
         Ok((msg, secret)) => {
@@ -622,7 +641,7 @@ async fn flush_deliveries(app: &AppHandle) {
             _ => false,
         };
         if ready {
-            let _ = send_one(app, d.id).await;
+            let _ = send_one(app, d.id, false).await;
         }
     }
 }
@@ -690,9 +709,14 @@ fn save_destination(state: State<AppState>, destination: DestinationInput, secre
     // A passed test only counts for the settings it was run with.
     let before = existing.as_ref().map(|d| deliver::Config::parse(&d.config));
     let same_route = before.as_ref().is_some_and(|b| secret.is_none() && (&b.url, &b.host, b.port, &b.username, &b.from, &b.to) == (&config.url, &config.host, config.port, &config.username, &config.from, &config.to));
-    config.tested = same_route && before.is_some_and(|b| b.tested);
+    config.tested = same_route && before.as_ref().is_some_and(|b| b.tested);
     if config.auto && !config.tested {
         return Err("자동 전송은 시험 전송이 성공한 뒤에 켤 수 있습니다. 먼저 '확인 후 전송'으로 저장하고 시험 전송을 해 주세요.".into());
+    }
+    // Switching to automatic is about what comes next: what was waiting for approval until
+    // now doesn't all go out at once.
+    if config.auto && before.as_ref().is_some_and(|b| !b.auto) {
+        state.db.skip_pending(destination.id).map_err(err)?;
     }
     let kind = existing.map_or(destination.kind, |d| d.kind);
     let id = state
@@ -720,7 +744,7 @@ async fn test_destination(app: AppHandle, id: i64) -> Result<(), String> {
     let state = app.state::<AppState>();
     let dest = state.db.destination(id).map_err(err)?;
     let mut config = deliver::Config::parse(&dest.config);
-    let secret = destination_secret(id).and_then(|e| Ok(e.get_password()?)).map_err(|_| "저장된 접속 정보를 읽을 수 없습니다. 전송 대상을 다시 저장해 주세요.".to_string())?;
+    let secret = read_secret(&dest, &config).map_err(err)?;
     let sample = deliver::Message {
         title: "OmniSync 시험 전송".into(),
         rule_name: dest.name.clone(),
@@ -789,7 +813,7 @@ fn preview_delivery(state: State<AppState>, id: i64) -> Result<String, String> {
 /// Approve a waiting delivery, or send one again.
 #[tauri::command]
 async fn send_delivery(app: AppHandle, id: i64) -> Result<(), String> {
-    send_one(&app, id).await
+    send_one(&app, id, true).await
 }
 
 /// Decline a waiting delivery; it won't be offered or sent again.
@@ -806,9 +830,9 @@ async fn send_now(app: AppHandle, destination_id: i64, rule_id: i64, path: Strin
     let id = {
         let state = app.state::<AppState>();
         let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
-        state.db.queue_delivery(destination_id, &audio).map_err(err)?
+        state.db.queue_delivery(destination_id, &audio).map_err(err)?.0
     };
-    send_one(&app, id).await
+    send_one(&app, id, true).await
 }
 
 // ---- Preferences -------------------------------------------------------------------------
@@ -1132,7 +1156,8 @@ pub fn run() {
                 engine_problem: Default::default(),
                 awaiting: Default::default(),
                 delivering: Default::default(),
-                http: connectors::http_client(),
+                // No overall read limit here: each send sets its own (Mate may take 90 seconds to answer).
+                http: reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().unwrap_or_default(),
                 api_stop: Default::default(),
                 api_error: Default::default(),
                 update: Default::default(),

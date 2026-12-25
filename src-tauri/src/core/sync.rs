@@ -1,7 +1,7 @@
 //! Connector-agnostic sync engine: list → decide → download → record.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -61,33 +61,72 @@ pub enum Event<'a> {
     Engine(Option<String>),
 }
 
+/// What sets a file apart from another of the same name: its id, or a short stable digest
+/// of it when the id is long (a local source's ids are whole paths).
+fn tag(id: &str) -> String {
+    let id = sanitize(id);
+    if id.len() <= 40 {
+        return id;
+    }
+    // FNV-1a: the same in every build, unlike std's hasher.
+    format!("{:016x}", id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+}
+
 /// Local path (relative to the rule's folder) for each file, sanitized and collision-free.
 /// Cloud folders may hold several files with the same name, and flattening adds more
-/// collisions; later ones (by file id, so it is stable across runs) get the id appended.
-fn plan_paths(files: &mut [FileMetadata], keep_hierarchy: bool) -> Vec<PathBuf> {
+/// collisions; the extra ones get a tag appended. `kept` is where each file (by id) was put
+/// last time: a file keeps that place, so a newcomer with the same name never takes over an
+/// existing recording's path (and with it its transcript, title and delivery history).
+fn plan_paths(files: &mut [FileMetadata], keep_hierarchy: bool, kept: &HashMap<String, PathBuf>) -> Vec<PathBuf> {
     files.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut taken = HashSet::new();
-    files
+    // Compare case-insensitively: macOS and Windows filesystems would merge them.
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let choices: Vec<[PathBuf; 2]> = files
         .iter()
         .map(|f| {
-            let mut path = PathBuf::new();
+            let mut dir = PathBuf::new();
             if keep_hierarchy {
-                path.extend(f.rel_dir.split('/').filter(|c| !c.is_empty()).map(sanitize));
+                dir.extend(f.rel_dir.split('/').filter(|c| !c.is_empty()).map(sanitize));
             }
             let name = sanitize(&f.name);
-            let mut candidate = path.join(&name);
-            // Compare case-insensitively: macOS and Windows filesystems would merge them.
-            if !taken.insert(candidate.to_string_lossy().to_lowercase()) {
-                let unique = match name.rsplit_once('.') {
-                    Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({}).{ext}", sanitize(&f.id)),
-                    _ => format!("{name} ({})", sanitize(&f.id)),
-                };
-                candidate = path.join(unique);
-                taken.insert(candidate.to_string_lossy().to_lowercase());
-            }
-            candidate
+            let tagged = match name.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({}).{ext}", tag(&f.id)),
+                _ => format!("{name} ({})", tag(&f.id)),
+            };
+            [dir.join(name), dir.join(tagged)]
         })
-        .collect()
+        .collect();
+    let mut taken = HashSet::new();
+    let mut planned: Vec<Option<PathBuf>> = files
+        .iter()
+        .zip(&choices)
+        .map(|(f, choice)| kept.get(&f.id).filter(|k| choice.contains(k) && taken.insert(key(k))).cloned())
+        .collect();
+    for (slot, [plain, tagged]) in planned.iter_mut().zip(choices) {
+        if slot.is_none() {
+            let path = if taken.insert(key(&plain)) { plain } else { tagged };
+            taken.insert(key(&path));
+            *slot = Some(path);
+        }
+    }
+    planned.into_iter().flatten().collect()
+}
+
+/// Move a recording and what was made from it (transcript, summary, title, deliveries) to
+/// a new path. False when the file could not be moved; nothing has changed then.
+fn relocate(db: &Db, from: &Path, to: &Path) -> bool {
+    if let Some(dir) = to.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::rename(from, to).is_err() {
+        return false;
+    }
+    if is_audio(from) {
+        let _ = std::fs::rename(transcript_path(from), transcript_path(to));
+        let _ = std::fs::rename(summary_path(from), summary_path(to));
+    }
+    let _ = db.move_path(from, to);
+    true
 }
 
 /// Ending of a download in progress; hidden, and unlikely to be anybody else's file.
@@ -130,7 +169,12 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
 
     emit(Event::Info("파일 목록 조회 중...".into()));
     let mut files = conn.list_files(&rule.folder_id, &rule.filter).await?;
-    let paths = plan_paths(&mut files, rule.keep_hierarchy);
+    let mut previous = HashMap::new();
+    for file in &files {
+        previous.extend(db.get_download(rule.id, &file.id)?.map(|d| (file.id.clone(), d)));
+    }
+    let kept = previous.iter().filter_map(|(id, d)| Some((id.clone(), Path::new(&d.local_path).strip_prefix(&root).ok()?.to_path_buf()))).collect();
+    let paths = plan_paths(&mut files, rule.keep_hierarchy, &kept);
     let total = files.len();
     emit(Event::Info(format!("대상 파일 {total}개")));
 
@@ -141,7 +185,27 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
     for (i, (file, rel)) in files.iter().zip(&paths).enumerate() {
         emit(Event::Progress { current: i + 1, total, name: &file.name });
         let dest = root.join(rel);
-        if !needs_download(db.get_download(rule.id, &file.id)?.as_ref(), file, &dest, rule.keep_deleted) {
+        let record = Download { md5: file.md5.clone(), modified_time: file.modified_time.clone(), local_path: dest.to_string_lossy().into_owned() };
+        let mut prev = previous.remove(&file.id);
+        match &prev {
+            // Same version, new place (renamed remotely, or the rule's folder or layout
+            // changed): move what we have instead of downloading and transcribing it again.
+            Some(p) if p.md5 == file.md5 && p.modified_time == file.modified_time && Path::new(&p.local_path) != dest && !dest.exists() => {
+                if relocate(db, Path::new(&p.local_path), &dest) {
+                    db.record_download(rule.id, &file.id, &record)?;
+                    emit(Event::Info(format!("이름 변경 반영: {}", rel.display())));
+                    prev = Some(record.clone());
+                }
+            }
+            // No record but the file is already here (the rule was deleted and made again,
+            // or points at a folder synced before): take it as ours, results and all.
+            None if file.size.is_some() && dest.metadata().is_ok_and(|m| Some(m.len()) == file.size) => {
+                db.record_download(rule.id, &file.id, &record)?;
+                prev = Some(record.clone());
+            }
+            _ => {}
+        }
+        if !needs_download(prev.as_ref(), file, &dest, rule.keep_deleted) {
             sum.skipped += 1;
             if dest.exists() {
                 jobs.extend(job_for(&dest, rule, db));
@@ -157,11 +221,7 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
             }
             conn.download_file(file, &tmp).await?;
             tokio::fs::rename(&tmp, &dest).await?;
-            db.record_download(
-                rule.id,
-                &file.id,
-                &Download { md5: file.md5.clone(), modified_time: file.modified_time.clone(), local_path: dest.to_string_lossy().into_owned() },
-            )
+            db.record_download(rule.id, &file.id, &record)
         }
         .await;
         match res {
@@ -274,10 +334,14 @@ mod tests {
     #[test]
     fn paths_are_safe_and_unique() {
         let mut files = vec![file("b", "A.mp3", "x"), file("a", "a.mp3", "x"), file("c", "../evil", "../.."), file("d", "a.mp3", "y")];
-        let kept = plan_paths(&mut files, true);
+        let kept = plan_paths(&mut files, true, &HashMap::new());
         assert_eq!(kept, ["x/a.mp3", "x/A (b).mp3", "_/_/.._evil", "y/a.mp3"].map(PathBuf::from));
-        let flat = plan_paths(&mut files, false);
+        let flat = plan_paths(&mut files, false, &HashMap::new());
         assert_eq!(flat, ["a.mp3", "A (b).mp3", ".._evil", "a (d).mp3"].map(PathBuf::from));
+        // A file that already has a place keeps it, even when a newcomer sorts ahead of it.
+        let held = HashMap::from([("b".to_string(), PathBuf::from("x/A.mp3"))]);
+        assert_eq!(plan_paths(&mut files, true, &held)[..2], ["x/a (a).mp3", "x/A.mp3"].map(PathBuf::from));
+        assert_eq!(tag(&"long/".repeat(20)).len(), 16);
     }
 
     /// The whole engine against a real connector (a local folder): first run copies, second
@@ -325,6 +389,22 @@ mod tests {
         std::fs::write(src.join("회의/b.m4a"), "two, edited").unwrap();
         assert_eq!(run(rule.clone()).await.downloaded, 1);
         assert_eq!(std::fs::read_to_string(dst.join("회의/b.m4a")).unwrap(), "two, edited");
+
+        // A changed layout moves the file with its results and title instead of fetching it again.
+        let old = dst.join("회의/b.m4a");
+        std::fs::write(transcript_path(&old), "전사").unwrap();
+        db.set_title_ai(&old, Some("제목")).unwrap();
+        let flat = run(SyncRule { keep_hierarchy: false, ..rule.clone() }).await;
+        assert_eq!((flat.downloaded, old.exists()), (0, false));
+        assert_eq!(std::fs::read_to_string(transcript_path(&dst.join("b.m4a"))).unwrap(), "전사");
+        assert_eq!(db.recording(&dst.join("b.m4a")).unwrap().title(), Some("제목"));
+
+        // A rule made again over the same folder takes the files as they are: nothing is
+        // downloaded, and the transcript stays.
+        db.delete_rule(rule.id).unwrap();
+        let again = SyncRule { id: db.save_rule(&SyncRule { id: 0, keep_hierarchy: false, ..rule.clone() }).unwrap(), keep_hierarchy: false, ..rule.clone() };
+        assert_eq!(run(again).await.downloaded, 0);
+        assert!(transcript_path(&dst.join("b.m4a")).exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

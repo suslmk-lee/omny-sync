@@ -81,6 +81,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
   const [text, setText] = useState<string | null>(null); // null = loading
   const [copied, setCopied] = useState(false);
   const [draft, setDraft] = useState<string | null>(null); // title being edited
+  const [busy, setBusy] = useState(false);
   const [local, setLocal] = useState(0); // re-read after an edit made here
   const [destinations, setDestinations] = useState<Destination[]>([]);
   // Recordings whose transcript or summary contains the search words, with the words around them.
@@ -157,8 +158,10 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
     pick(next);
     list.current?.querySelector(`[data-key="${CSS.escape(keyOf(next))}"]`)?.scrollIntoView({ block: "nearest" });
   };
-  const run = (cmd: string, args: Record<string, unknown>) =>
-    invoke(cmd, args).then(() => setNotice(""), (e) => setNotice(String(e))).then(() => setLocal((n) => n + 1));
+  const run = (cmd: string, args: Record<string, unknown>) => {
+    setBusy(true); // one action at a time: a second click must not send or reprocess twice
+    return invoke(cmd, args).then(() => setNotice(""), (e) => setNotice(String(e))).then(() => (setBusy(false), setLocal((n) => n + 1)));
+  };
   const target = file && { ruleId: file.rule_id, path: file.path };
   const saveTitle = (title: string) => target && run("set_title", { ...target, title }).then(() => setDraft(null));
   const reprocess = (what: "transcript" | "summary" | "retry") => target && run("reprocess_file", { ...target, what });
@@ -291,13 +294,13 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
             {file.status === "failed" && (
               <div className="mb-3 flex items-center justify-between gap-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
                 <span className="min-w-0 break-words">처리하지 못했습니다. {file.error}</span>
-                <button className={small} disabled={syncing} onClick={() => reprocess("retry")}>다시 시도</button>
+                <button className={small} disabled={syncing || busy} onClick={() => reprocess("retry")}>다시 시도</button>
               </div>
             )}
             {file.status === "pending" && (
               <div className="mb-3 flex items-center justify-between gap-3 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
                 <span>아직 전사 · 요약하지 않은 녹음입니다. 규칙의 기간 조건에 드는 녹음은 다음 동기화 때 자동으로 처리됩니다.</span>
-                <button className={small} disabled={syncing} onClick={() => reprocess("retry")}>지금 만들기</button>
+                <button className={small} disabled={syncing || busy} onClick={() => reprocess("retry")}>지금 만들기</button>
               </div>
             )}
 
@@ -307,8 +310,8 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                   {tab("summary", "요약", file.summary)}
                   {tab("transcript", "전사", file.transcript)}
                 </div>
-                {view === "summary" && file.summary && <Confirm label="요약 다시 만들기" disabled={syncing} onConfirm={() => reprocess("summary")} />}
-                {view === "transcript" && file.transcript && <Confirm label="다시 전사" disabled={syncing} onConfirm={() => reprocess("transcript")} />}
+                {view === "summary" && file.summary && <Confirm label="요약 다시 만들기" disabled={syncing || busy} onConfirm={() => reprocess("summary")} />}
+                {view === "transcript" && file.transcript && <Confirm label="다시 전사" disabled={syncing || busy} onConfirm={() => reprocess("transcript")} />}
               </div>
             )}
             {file.summary && destinations.length > 0 && (
@@ -319,7 +322,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                     key={d.id}
                     label={sentLabel(d)}
                     armedLabel={file.deliveries.some((x) => x.destination_id === d.id && x.status === "sent") ? "이미 보냈습니다. 한 번 더 누르면 다시 전송" : `한 번 더 누르면 ${d.name}(으)로 전송`}
-                    disabled={syncing}
+                    disabled={syncing || busy}
                     onConfirm={() => sendTo(d)}
                   />
                 ))}

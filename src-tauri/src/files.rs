@@ -221,12 +221,14 @@ pub fn search(rules: &[SyncRule], query: &str) -> Vec<Hit> {
 
 /// Turn a path the UI sent into a real one, refusing anything that escapes `root`.
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
-    let root = root.canonicalize().context("동기화 폴더를 찾을 수 없습니다")?;
-    let path = root.join(rel).canonicalize().context("파일을 찾을 수 없습니다")?;
-    if !path.starts_with(&root) {
+    let real_root = root.canonicalize().context("동기화 폴더를 찾을 수 없습니다. 드라이브가 연결되어 있는지 확인해 주세요.")?;
+    let real = root.join(rel).canonicalize().context("파일을 찾을 수 없습니다")?;
+    if !real.starts_with(&real_root) || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         bail!("동기화 폴더 밖의 파일입니다");
     }
-    Ok(path)
+    // Checked against the real location, but returned the way sync spells it (the database
+    // is keyed by that), which differs when the folder is reached through a symlink.
+    Ok(root.join(rel))
 }
 
 /// Text to show for a listed file: its transcript, its summary, or (for plain text files) itself.

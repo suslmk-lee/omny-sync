@@ -231,8 +231,9 @@ pub fn validate(kind: &str, config: &Config, secret: Option<&str>) -> Result<(),
         "mate" => {
             let url = config.url.trim();
             // Plain http only for a server on this machine: the token and transcripts travel in the request.
-            let local = url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1");
-            if !url.starts_with("https://") && !local {
+            let parsed = reqwest::Url::parse(url).map_err(|_| "Mate 서버 주소가 올바르지 않습니다")?;
+            let local = parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"));
+            if parsed.scheme() != "https" && !local {
                 return Err("Mate 서버 주소는 https:// 로 시작해야 합니다".into());
             }
             match secret {
@@ -265,7 +266,7 @@ async fn send_mate(http: &reqwest::Client, config: &Config, token: &str, msg: &M
         .body(body)
         .send()
         .await
-        .map_err(|e| SendError::transient(format!("Mate 서버에 연결하지 못했습니다: {e}")))?;
+        .map_err(|e| SendError::transient(format!("Mate 서버에 연결하지 못했습니다: {}", why(e))))?;
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -286,9 +287,21 @@ pub async fn test(http: &reqwest::Client, kind: &str, config: &Config, secret: &
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| SendError::transient(format!("Mate 서버에 연결하지 못했습니다: {e}")))?;
+        .map_err(|e| SendError::transient(format!("Mate 서버에 연결하지 못했습니다: {}", why(e))))?;
     let status = res.status();
     if status.is_success() { Ok(()) } else { Err(mate_error(status, &res.text().await.unwrap_or_default())) }
+}
+
+/// Why a request never got an answer, without the address: a Slack webhook URL is a secret
+/// and this text ends up in the delivery record and the activity log.
+fn why(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        "응답 시간이 초과되었습니다".into()
+    } else if e.is_connect() {
+        "인터넷 연결을 확인해 주세요".into()
+    } else {
+        e.without_url().to_string()
+    }
 }
 
 async fn send_slack(http: &reqwest::Client, webhook: &str, msg: &Message) -> Result<(), SendError> {
@@ -298,7 +311,7 @@ async fn send_slack(http: &reqwest::Client, webhook: &str, msg: &Message) -> Res
         .json(&serde_json::json!({ "text": slack_text(msg) }))
         .send()
         .await
-        .map_err(|e| SendError::transient(format!("Slack에 연결하지 못했습니다: {e}")))?;
+        .map_err(|e| SendError::transient(format!("Slack에 연결하지 못했습니다: {}", why(e))))?;
     let status = res.status();
     if status.is_success() {
         return Ok(());
@@ -482,6 +495,8 @@ mod tests {
         assert!(validate("slack", &Config::default(), None).is_ok()); // keeping the stored one
         let mate = |url: &str| Config { url: url.into(), ..Default::default() };
         assert!(validate("mate", &mate("https://mate.example.com"), Some("qmr_abc")).is_ok());
+        assert!(validate("mate", &mate("http://localhost:8080"), Some("qmr_abc")).is_ok());
+        assert!(validate("mate", &mate("http://localhost.evil.example"), Some("qmr_abc")).is_err());
         assert!(validate("mate", &mate("http://localhost:8080"), Some("qmr_abc")).is_ok());
         assert!(validate("mate", &mate("http://mate.example.com"), Some("qmr_abc")).is_err()); // token over plain http
         assert!(validate("mate", &mate("https://mate.example.com"), Some("ghp_abc")).is_err());
