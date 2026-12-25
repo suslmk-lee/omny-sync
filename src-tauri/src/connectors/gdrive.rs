@@ -182,7 +182,7 @@ fn export_target(mime: &str, format: ExportFormat) -> Option<(&'static str, &'st
 
 impl GDrive {
     pub fn new(account: i64) -> Self {
-        Self { account, http: Default::default(), watch: Default::default(), token: Default::default() }
+        Self { account, http: super::http_client(), watch: Default::default(), token: Default::default() }
     }
 
     async fn request_token(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {

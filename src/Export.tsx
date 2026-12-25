@@ -309,7 +309,7 @@ export default function Export({ rules }: { rules: Rule[] }) {
               const s = STATUS[d.status] ?? { label: d.status, tone: "bg-slate-100 text-slate-600" };
               return (
                 <li key={d.id} className="flex items-center gap-3 py-2 first:pt-0 last:pb-0">
-                  <span className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${s.tone}`}>{s.label}</span>
+                  <span className={`w-16 shrink-0 whitespace-nowrap rounded px-1.5 text-center py-0.5 text-[10px] font-medium ${s.tone}`}>{s.label}</span>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm">{d.title} <span className="text-slate-400">→</span> {d.destination}</p>
                     <p className="truncate text-xs text-slate-500" title={d.last_error ?? d.note ?? ""}>

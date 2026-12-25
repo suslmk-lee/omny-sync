@@ -90,6 +90,22 @@ fn plan_paths(files: &mut [FileMetadata], keep_hierarchy: bool) -> Vec<PathBuf> 
         .collect()
 }
 
+/// Ending of a download in progress; hidden, and unlikely to be anybody else's file.
+const PARTIAL: &str = ".omnisync-part";
+
+/// Remove downloads cut short by quitting the app or losing power. Nothing else is running
+/// in this folder now: the app does one thing at a time.
+fn sweep_partials(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => sweep_partials(&path),
+            Ok(t) if t.is_file() && entry.file_name().to_string_lossy().ends_with(PARTIAL) => drop(std::fs::remove_file(&path)),
+            _ => {}
+        }
+    }
+}
+
 /// Idempotency rule: skip only if we recorded this exact remote version at this exact path
 /// and the local file is still there.
 fn needs_download(prev: Option<&Download>, file: &FileMetadata, dest: &Path, keep_deleted: bool) -> bool {
@@ -109,6 +125,8 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
     }
     let root = PathBuf::from(rule.local_path.trim());
     tokio::fs::create_dir_all(&root).await?;
+
+    sweep_partials(&root);
 
     emit(Event::Info("파일 목록 조회 중...".into()));
     let mut files = conn.list_files(&rule.folder_id, &rule.filter).await?;
@@ -132,7 +150,7 @@ pub async fn run(db: &Db, conn: &dyn StorageConnector, rule: &SyncRule, prompt: 
         }
         // Download next to the target and rename, so an interrupted run never leaves a
         // truncated file under the real name (or destroys the previous good copy).
-        let tmp = PathBuf::from(format!("{}.part", dest.display()));
+        let tmp = dest.with_file_name(format!(".{}{PARTIAL}", dest.file_name().unwrap_or_default().to_string_lossy()));
         let res: Result<()> = async {
             if let Some(dir) = dest.parent() {
                 tokio::fs::create_dir_all(dir).await?;
@@ -288,8 +306,12 @@ mod tests {
         assert!(!dst.join("skip.pdf").exists());
         assert!(db.item_for(&dst.join("a.m4a")).unwrap().is_some());
 
+        // A download cut short by quitting leaves a partial file; the next run clears it.
+        let partial = dst.join("회의/.c.m4a.omnisync-part");
+        std::fs::write(&partial, "half").unwrap();
         let second = run(rule.clone()).await;
         assert_eq!((second.downloaded, second.skipped), (0, 2));
+        assert!(!partial.exists());
 
         // Deleted locally: comes back by default, stays away when the rule says so.
         std::fs::remove_file(dst.join("a.m4a")).unwrap();

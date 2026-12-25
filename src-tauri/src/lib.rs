@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 
 use connectors::{AccountInfo, Provider, StorageConnector};
@@ -54,6 +54,9 @@ struct AppState {
     /// Tray menu entry whose label follows the update state.
     update_item: MenuItem<tauri::Wry>,
 }
+
+/// What a sync reports when the server could not be reached at all.
+const OFFLINE: &str = "인터넷에 연결되어 있지 않거나 저장소 서버가 응답하지 않습니다.";
 
 fn err(e: impl std::fmt::Display) -> String {
     format!("{e:#}")
@@ -283,7 +286,7 @@ where
     }
     let _ = app.emit("sync-state", true);
     log(app, "info", format!("{label} 시작"));
-    let res = work.await.map_err(err);
+    let res = work.await.map_err(|e| if connectors::is_offline(&e) { OFFLINE.to_string() } else { err(e) });
     *state.working.lock().unwrap() = None;
     state.syncing.store(false, Ordering::SeqCst);
     let _ = app.emit("sync-state", false);
@@ -1008,7 +1011,9 @@ fn show_window(app: &AppHandle) {
 
 /// Where one rule stands with the scheduler.
 struct Schedule {
-    last: Instant,
+    /// When the rule runs next. Wall-clock time, so hours spent asleep count: a Mac that
+    /// wakes up syncs right away instead of waiting out the rest of the interval.
+    due: SystemTime,
     /// The rule as of its last fully successful sync. While it is unchanged, a "no changes"
     /// answer from the connector is enough to skip the run.
     settled: Option<String>,
@@ -1017,10 +1022,14 @@ struct Schedule {
     failures: u32,
 }
 
-/// Seconds to wait before the rule's next scheduled run.
-fn wait_secs(interval_minutes: u64, failures: u32) -> u64 {
+/// Seconds to wait before retrying a rule whose last `failures` runs failed. Each failure
+/// doubles the wait (up to 6 hours). Being offline usually passes quickly (a Mac that just
+/// woke up, Wi-Fi reconnecting), so that starts over at 2 minutes instead of a whole interval.
+fn retry_secs(interval_minutes: u64, failures: u32, offline: bool) -> u64 {
     let base = interval_minutes * 60;
-    base.saturating_mul(1 << failures.min(6)).min(6 * 3600).max(base)
+    let doubled = |from: u64| from.saturating_mul(1 << failures.saturating_sub(1).min(6));
+    let normal = doubled(base * 2).min(6 * 3600).max(base);
+    if offline { doubled(120).min(normal) } else { normal }
 }
 
 /// Once a minute: run every enabled rule whose interval has elapsed and whose source reports changes.
@@ -1040,12 +1049,14 @@ async fn scheduler(handle: AppHandle) {
         let Ok(rules) = state.db.rules() else { continue };
         schedules.retain(|id, _| rules.iter().any(|r| r.id == *id));
         for rule in rules.iter().filter(|r| r.enabled && r.interval_minutes > 0) {
-            let schedule = schedules.entry(rule.id).or_insert_with(|| Schedule { last: Instant::now(), settled: None, failures: 0 });
+            // A rule's first run comes on the first tick: a minute after launch, or after it is added.
+            let schedule = schedules.entry(rule.id).or_insert_with(|| Schedule { due: SystemTime::now(), settled: None, failures: 0 });
             // Busy with a manual sync or a NotebookLM job: look again next minute.
-            if state.syncing.load(Ordering::SeqCst) || schedule.last.elapsed() < Duration::from_secs(wait_secs(rule.interval_minutes, schedule.failures)) {
+            if state.syncing.load(Ordering::SeqCst) || SystemTime::now() < schedule.due {
                 continue;
             }
-            schedule.last = Instant::now();
+            let interval = Duration::from_secs(rule.interval_minutes * 60);
+            schedule.due = SystemTime::now() + interval;
             let snapshot = serde_json::to_string(rule).ok();
             if schedule.settled.is_some() && schedule.settled == snapshot {
                 if let Ok(conn) = connector(&state, rule.account_id) {
@@ -1056,7 +1067,8 @@ async fn scheduler(handle: AppHandle) {
                     }
                 }
             }
-            match run_rule(&handle, rule).await {
+            let res = run_rule(&handle, rule).await;
+            match &res {
                 Ok(s) if s.failed == 0 => {
                     schedule.failures = 0;
                     schedule.settled = snapshot;
@@ -1064,8 +1076,11 @@ async fn scheduler(handle: AppHandle) {
                 _ => {
                     schedule.failures += 1;
                     schedule.settled = None; // retry in full next time
-                    let next = wait_secs(rule.interval_minutes, schedule.failures) / 60;
-                    log(&handle, "info", format!("[{}] 실패한 항목이 있어 약 {next}분 뒤 다시 시도합니다", rule.display_name()));
+                    let offline = res.as_ref().is_err_and(|e| e == OFFLINE);
+                    let wait = retry_secs(rule.interval_minutes, schedule.failures, offline);
+                    schedule.due = SystemTime::now() + Duration::from_secs(wait);
+                    let why = if offline { "연결이 돌아오는지" } else { "실패한 항목이 있어" };
+                    log(&handle, "info", format!("[{}] {why} 약 {}분 뒤 다시 확인합니다", rule.display_name(), wait.div_ceil(60)));
                 }
             }
         }
@@ -1100,7 +1115,7 @@ pub fn run() {
                 engine_problem: Default::default(),
                 awaiting: Default::default(),
                 delivering: Default::default(),
-                http: Default::default(),
+                http: connectors::http_client(),
                 api_stop: Default::default(),
                 api_error: Default::default(),
                 update: Default::default(),
@@ -1218,12 +1233,13 @@ mod tests {
 
     #[test]
     fn retry_wait_doubles_up_to_six_hours() {
-        assert_eq!(wait_secs(5, 0), 300);
-        assert_eq!(wait_secs(5, 1), 600);
-        assert_eq!(wait_secs(5, 3), 2400);
-        assert_eq!(wait_secs(5, 30), 300 * 64); // doubling stops after six failures
-        assert_eq!(wait_secs(60, 30), 6 * 3600); // and never exceeds six hours
-        assert_eq!(wait_secs(720, 2), 720 * 60); // never shorter than the interval itself
+        assert_eq!(retry_secs(5, 1, false), 600);
+        assert_eq!(retry_secs(5, 3, false), 2400);
+        assert_eq!(retry_secs(5, 30, false), 6 * 3600); // never more than six hours
+        assert_eq!(retry_secs(720, 2, false), 720 * 60); // never shorter than the interval itself
+        assert_eq!(retry_secs(20, 1, true), 120); // offline: back in two minutes
+        assert_eq!(retry_secs(20, 3, true), 480);
+        assert_eq!(retry_secs(20, 9, true), 7680); // tops out at about two hours
     }
 
     #[test]

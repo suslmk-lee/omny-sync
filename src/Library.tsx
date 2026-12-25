@@ -61,7 +61,7 @@ const chip = "shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-
 function Status({ status }: { status: Item["status"] }) {
   if (status === "processing") return <span className={chip + " animate-pulse bg-blue-600 text-white"}>처리 중</span>;
   if (status === "failed") return <span className={chip + " bg-red-100 text-red-700"}>실패</span>;
-  if (status === "pending") return <span className={chip + " bg-slate-200 text-slate-600"}>대기</span>;
+  if (status === "pending") return <span className={chip + " bg-slate-200 text-slate-600"}>전사 전</span>;
   return null;
 }
 
@@ -111,6 +111,10 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
   }, [stamp, local]);
 
   const file = files?.find((f) => keyOf(f) === selected) ?? null;
+  // Open on the newest file instead of an empty pane (also when the selected one disappears).
+  useEffect(() => {
+    if (files?.length && !file) pick(files[0]);
+  }, [files]);
   const rules = [...new Map((files ?? []).map((f) => [f.rule_id, f.rule_name])).entries()];
   // What can be shown for this file, and under which reader kind.
   const kind = !file ? null : file.audio ? (view === "summary" ? file.summary && "summary" : file.transcript && "transcript") : isText(file) && "self";
@@ -179,7 +183,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
   );
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[19rem_1fr] gap-3">
+    <div className="grid min-h-0 flex-1 grid-cols-[19rem_minmax(0,1fr)] gap-3">
       <section className={card + " flex min-h-0 flex-col !p-0"}>
         <div className="space-y-2 border-b border-slate-200 p-2">
           <input className={input} type="search" placeholder="제목 · 파일 이름 · 내용 검색" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -256,8 +260,8 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                     <button className={btnGhost} type="button" onClick={() => setDraft(null)}>취소</button>
                   </form>
                 ) : (
-                  <div className="flex items-center gap-2">
-                    <h2 className="truncate text-base font-semibold" title={file.title ?? file.name}>{file.title ?? file.name}</h2>
+                  <div className="flex items-start gap-2">
+                    <h2 className="line-clamp-2 text-base font-semibold leading-snug" title={file.title ?? file.name}>{file.title ?? file.name}</h2>
                     {file.audio && (
                       <button className={small} onClick={() => setDraft(file.title ?? "")}>제목 수정</button>
                     )}
@@ -267,7 +271,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                   </div>
                 )}
                 <p className="mt-0.5 truncate text-xs text-slate-500" title={file.path}>
-                  {file.rule_name} · {file.path} · {when(file.modified)} · {size(file.size)}
+                  {when(file.modified)} · {size(file.size)} · {file.rule_name} · {file.path}
                 </p>
               </div>
               {draft === null && (
@@ -292,7 +296,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
             )}
             {file.status === "pending" && (
               <div className="mb-3 flex items-center justify-between gap-3 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
-                <span>아직 만들지 않은 항목이 있습니다. 다음 동기화 때 만들어집니다.</span>
+                <span>아직 전사 · 요약하지 않은 녹음입니다. 규칙의 기간 조건에 드는 녹음은 다음 동기화 때 자동으로 처리됩니다.</span>
                 <button className={small} disabled={syncing} onClick={() => reprocess("retry")}>지금 만들기</button>
               </div>
             )}

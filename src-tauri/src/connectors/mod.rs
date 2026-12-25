@@ -54,6 +54,21 @@ pub struct Field {
     pub secret: bool,
 }
 
+/// HTTP client for everything the app talks to. Without these limits a connection that
+/// stalls (Wi-Fi dropping mid-download, a Mac waking from sleep) would hang its sync forever.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .unwrap_or_default()
+}
+
+/// True when `e` means "could not reach the server at all" (offline, DNS, timeout).
+pub fn is_offline(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
+}
+
 /// What the UI needs to offer a storage provider without knowing anything about it.
 #[derive(Clone, Serialize)]
 pub struct Provider {
