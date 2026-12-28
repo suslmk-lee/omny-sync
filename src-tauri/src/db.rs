@@ -71,6 +71,8 @@ pub struct Chat {
     #[serde(skip)]
     pub notebook: Option<String>,
     pub messages: Vec<ChatMessage>,
+    /// The question NotebookLM is answering right now, if any (filled in by the app).
+    pub asking: Option<String>,
 }
 
 impl Recording {
@@ -446,7 +448,7 @@ impl Db {
             conn.query_row("SELECT chat_notebook, chat_closed FROM recordings WHERE local_path = ?1", params![path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
         let mut stmt = conn.prepare("SELECT role, text, at FROM chats WHERE local_path = ?1 ORDER BY id")?;
         let messages = stmt.query_map(params![path], |r| Ok(ChatMessage { role: r.get(0)?, text: r.get(1)?, at: r.get(2)? }))?.collect::<rusqlite::Result<_>>()?;
-        Ok(Chat { state: if closed { "closed" } else if notebook.is_some() { "open" } else { "none" }, notebook, messages })
+        Ok(Chat { state: if closed { "closed" } else if notebook.is_some() { "open" } else { "none" }, notebook, messages, asking: None })
     }
 
     pub fn add_chat_message(&self, local_path: &Path, role: &str, text: &str) -> Result<()> {

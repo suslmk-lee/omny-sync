@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Confirm, small } from "./bits";
 import type { Destination } from "./Export";
 import type { Rule } from "./types";
@@ -24,32 +25,35 @@ type Item = {
   deliveries: { id: number; destination_id: number; status: string; sent_at: number | null }[];
 };
 type View = "transcript" | "summary" | "chat";
-type Chat = { state: "none" | "open" | "closed"; messages: { role: "user" | "assistant"; text: string; at: number }[] };
+type Chat = { state: "none" | "open" | "closed"; asking: string | null; messages: { role: "user" | "assistant"; text: string; at: number }[] };
 
 /** Follow-up questions about one recording, answered by NotebookLM from its transcript. */
 function Questions({ file, onError }: { file: Item; onError: (message: string) => void }) {
   const [chat, setChat] = useState<Chat | null>(null);
   const [question, setQuestion] = useState("");
-  const [asking, setAsking] = useState(""); // the question being answered
   const [closing, setClosing] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   const target = { ruleId: file.rule_id, path: file.path };
 
+  // The app holds the question while NotebookLM answers, so it is still here after a look at
+  // another tab or recording; "chat-changed" says an answer (or a failure) has arrived.
+  const load = () => invoke<Chat>("get_chat", target).then(setChat, (e) => onError(String(e)));
   useEffect(() => {
-    invoke<Chat>("get_chat", target).then(setChat, (e) => onError(String(e)));
+    load();
+    const sub = listen("chat-changed", load);
+    return () => void sub.then((off) => off());
   }, []);
+  const asking = chat?.asking ?? "";
   useEffect(() => end.current?.scrollIntoView({ block: "nearest" }), [chat, asking]);
 
   const ask = (e: React.FormEvent) => {
     e.preventDefault();
     const q = question.trim();
     if (!q || asking) return;
-    setAsking(q);
+    setChat(chat && { ...chat, asking: q });
     setQuestion("");
     onError("");
-    invoke<Chat>("ask_chat", { ...target, question: q })
-      .then(setChat, (err) => (onError(String(err)), setQuestion(q)))
-      .finally(() => setAsking(""));
+    invoke<Chat>("ask_chat", { ...target, question: q }).then(setChat, (err) => (onError(String(err)), setQuestion(q), load()));
   };
   const close = () => {
     setClosing(true);

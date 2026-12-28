@@ -44,6 +44,8 @@ struct AppState {
     awaiting: std::sync::atomic::AtomicUsize,
     /// Rules a manual sync just got through, for the scheduler to stop backing off on.
     recovered: Mutex<std::collections::HashSet<i64>>,
+    /// Follow-up questions NotebookLM is answering right now, by recording.
+    asking: Mutex<HashMap<PathBuf, String>>,
     /// Held while sending to a destination, so nothing is ever sent twice at once.
     delivering: tokio::sync::Mutex<()>,
     http: reqwest::Client,
@@ -451,10 +453,17 @@ fn set_title(state: State<AppState>, rule_id: i64, path: String, title: String) 
 // Follow-up questions go to NotebookLM outside the one-job-at-a-time lock: each has a
 // notebook of its own, so asking doesn't have to wait for a sync or transcription to finish.
 
+/// The recording's conversation, including a question that is still being answered.
+fn chat_of(state: &AppState, audio: &Path) -> Result<db::Chat, String> {
+    let mut chat = state.db.chat(audio).map_err(err)?;
+    chat.asking = state.asking.lock().unwrap().get(audio).cloned();
+    Ok(chat)
+}
+
 #[tauri::command(async)]
 fn get_chat(state: State<AppState>, rule_id: i64, path: String) -> Result<db::Chat, String> {
     let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
-    state.db.chat(&audio).map_err(err)
+    chat_of(&state, &audio)
 }
 
 /// Ask NotebookLM about a recording. The first question uploads the transcript to a
@@ -463,31 +472,52 @@ fn get_chat(state: State<AppState>, rule_id: i64, path: String) -> Result<db::Ch
 async fn ask_chat(app: AppHandle, rule_id: i64, path: String, question: String) -> Result<db::Chat, String> {
     let state = app.state::<AppState>();
     let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
-    let question = question.trim();
+    let question = question.trim().to_owned();
     if question.is_empty() {
         return Err("질문을 입력해 주세요".into());
     }
-    let chat = state.db.chat(&audio).map_err(err)?;
+    // The question is held here while it is answered, so the window can show it again after
+    // looking elsewhere, and a second one can't start (and open a second notebook) meanwhile.
+    {
+        let mut asking = state.asking.lock().unwrap();
+        if asking.contains_key(&audio) {
+            return Err("앞의 질문에 답하는 중입니다. 답이 온 뒤에 물어 주세요.".into());
+        }
+        asking.insert(audio.clone(), question.clone());
+    }
+    let res = answer(&app, &audio, &question).await;
+    state.asking.lock().unwrap().remove(&audio);
+    let _ = app.emit("chat-changed", ());
+    if let Err(e) = &res {
+        // The window may be showing something else by now; the activity log keeps the reason.
+        log(&app, "error", format!("질문에 답을 받지 못했습니다 :: {} :: {e}", audio.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    res?;
+    chat_of(&state, &audio)
+}
+
+async fn answer(app: &AppHandle, audio: &Path, question: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let chat = state.db.chat(audio).map_err(err)?;
     let notebook = match (chat.state, chat.notebook) {
         ("closed", _) => return Err("NotebookLM 세션을 삭제해 더 질문할 수 없습니다".into()),
         (_, Some(notebook)) => notebook,
         _ => {
-            let transcript = transcribe::transcript_path(&audio);
+            let transcript = transcribe::transcript_path(audio);
             if !transcript.is_file() {
                 return Err("전사문이 있어야 질문할 수 있습니다".into());
             }
             let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let title = state.db.recording(&audio).map_err(err)?.title().map_or(name, str::to_owned);
+            let title = state.db.recording(audio).map_err(err)?.title().map_or(name, str::to_owned);
             let notebook = transcribe::chat_open(&title, &transcript).await.map_err(err)?;
-            state.db.open_chat(&audio, &notebook).map_err(err)?;
-            log(&app, "info", format!("NotebookLM 질문 세션 시작 :: {title}"));
+            state.db.open_chat(audio, &notebook).map_err(err)?;
+            log(app, "info", format!("NotebookLM 질문 세션 시작 :: {title}"));
             notebook
         }
     };
     let answer = transcribe::chat_ask(&notebook, question).await.map_err(err)?;
-    state.db.add_chat_message(&audio, "user", question).map_err(err)?;
-    state.db.add_chat_message(&audio, "assistant", &answer).map_err(err)?;
-    state.db.chat(&audio).map_err(err)
+    state.db.add_chat_message(audio, "user", question).map_err(err)?;
+    state.db.add_chat_message(audio, "assistant", &answer).map_err(err)
 }
 
 /// Delete the recording's notebook from NotebookLM. What was asked and answered stays
@@ -496,12 +526,15 @@ async fn ask_chat(app: AppHandle, rule_id: i64, path: String, question: String) 
 async fn close_chat(app: AppHandle, rule_id: i64, path: String) -> Result<db::Chat, String> {
     let state = app.state::<AppState>();
     let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
+    if state.asking.lock().unwrap().contains_key(&audio) {
+        return Err("질문에 답하는 중입니다. 답이 온 뒤에 삭제해 주세요.".into());
+    }
     if let Some(notebook) = state.db.chat(&audio).map_err(err)?.notebook {
         transcribe::chat_close(&notebook).await.map_err(err)?;
         state.db.close_chat(&audio).map_err(err)?;
         log(&app, "info", format!("NotebookLM 질문 세션 삭제 :: {}", audio.file_name().unwrap_or_default().to_string_lossy()));
     }
-    state.db.chat(&audio).map_err(err)
+    chat_of(&state, &audio)
 }
 
 /// For one recording: redo the transcript (`what` = "transcript"), redo just the summary
@@ -1282,6 +1315,7 @@ pub fn run() {
                 engine_problem: Default::default(),
                 awaiting: Default::default(),
                 recovered: Default::default(),
+                asking: Default::default(),
                 delivering: Default::default(),
                 // No overall read limit here: each send sets its own (Mate may take 90 seconds to answer).
                 http: reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().unwrap_or_default(),
