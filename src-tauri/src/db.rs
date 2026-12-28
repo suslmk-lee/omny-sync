@@ -56,6 +56,23 @@ pub struct Recording {
     pub retry_at: Option<i64>,
 }
 
+#[derive(serde::Serialize)]
+pub struct ChatMessage {
+    /// "user" or "assistant".
+    pub role: String,
+    pub text: String,
+    pub at: i64,
+}
+
+#[derive(serde::Serialize)]
+pub struct Chat {
+    /// "none" (not started), "open", or "closed" (its notebook was deleted; no more questions).
+    pub state: &'static str,
+    #[serde(skip)]
+    pub notebook: Option<String>,
+    pub messages: Vec<ChatMessage>,
+}
+
 impl Recording {
     pub fn title(&self) -> Option<&str> {
         self.title_user.as_deref().or(self.title_ai.as_deref())
@@ -65,7 +82,7 @@ impl Recording {
 pub struct Db(Mutex<Connection>);
 
 /// Schema version this build reads and writes (`PRAGMA user_version`).
-const SCHEMA: i64 = 4;
+const SCHEMA: i64 = 5;
 
 /// Somewhere results are sent to. Its secret (webhook URL, password) lives in the OS keychain.
 #[derive(Clone, Serialize)]
@@ -229,6 +246,26 @@ impl Db {
             conn.execute_batch("BEGIN; ALTER TABLE recordings ADD COLUMN failures INTEGER NOT NULL DEFAULT 0; ALTER TABLE recordings ADD COLUMN failed_at INTEGER; PRAGMA user_version = 4; COMMIT;")
                 .context("데이터 구조 변경 실패")?;
         }
+        if version < 5 {
+            // Version 5: follow-up questions about a recording, and the NotebookLM notebook
+            // (`chat_notebook`) that holds its transcript while the conversation is open.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE recordings ADD COLUMN chat_notebook TEXT;
+                 ALTER TABLE recordings ADD COLUMN chat_closed INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE chats (
+                     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                     local_path TEXT NOT NULL,
+                     role       TEXT NOT NULL,          -- 'user' or 'assistant'
+                     text       TEXT NOT NULL,
+                     at         INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 CREATE INDEX chats_local_path ON chats (local_path);
+                 PRAGMA user_version = 5;
+                 COMMIT;",
+            )
+            .context("데이터 구조 변경 실패")?;
+        }
         // A send that was cut off (crash, quit) may or may not have gone out. Don't guess:
         // leave it for the user to look at instead of sending it again.
         conn.execute("UPDATE deliveries SET status = 'unknown', last_error = '전송 도중 앱이 종료되어 결과를 알 수 없습니다' WHERE status = 'sending'", [])?;
@@ -339,6 +376,8 @@ impl Db {
         conn.execute("DELETE FROM deliveries WHERE local_path = ?1", params![to])?;
         conn.execute("UPDATE recordings SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
         conn.execute("UPDATE deliveries SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
+        conn.execute("DELETE FROM chats WHERE local_path = ?1", params![to])?;
+        conn.execute("UPDATE chats SET local_path = ?2 WHERE local_path = ?1", params![from, to])?;
         Ok(())
     }
 
@@ -394,6 +433,36 @@ impl Db {
     pub fn set_failure(&self, local_path: &Path, error: &str) -> Result<()> {
         self.set_recording("error", local_path, Some(error))?;
         self.0.lock().unwrap().execute("UPDATE recordings SET failures = failures + 1, failed_at = unixepoch() WHERE local_path = ?1", params![local_path.to_string_lossy()])?;
+        Ok(())
+    }
+
+    // ---- Follow-up questions -------------------------------------------------------------
+
+    /// The conversation about a recording: where it stands and what has been said.
+    pub fn chat(&self, local_path: &Path) -> Result<Chat> {
+        let conn = self.0.lock().unwrap();
+        let path = local_path.to_string_lossy();
+        let (notebook, closed): (Option<String>, bool) =
+            conn.query_row("SELECT chat_notebook, chat_closed FROM recordings WHERE local_path = ?1", params![path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
+        let mut stmt = conn.prepare("SELECT role, text, at FROM chats WHERE local_path = ?1 ORDER BY id")?;
+        let messages = stmt.query_map(params![path], |r| Ok(ChatMessage { role: r.get(0)?, text: r.get(1)?, at: r.get(2)? }))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Chat { state: if closed { "closed" } else if notebook.is_some() { "open" } else { "none" }, notebook, messages })
+    }
+
+    pub fn add_chat_message(&self, local_path: &Path, role: &str, text: &str) -> Result<()> {
+        self.0.lock().unwrap().execute("INSERT INTO chats (local_path, role, text) VALUES (?1, ?2, ?3)", params![local_path.to_string_lossy(), role, text])?;
+        Ok(())
+    }
+
+    /// Remember the notebook a recording's conversation lives in.
+    pub fn open_chat(&self, local_path: &Path, notebook: &str) -> Result<()> {
+        self.set_recording("chat_notebook", local_path, Some(notebook))
+    }
+
+    /// The notebook is gone: the conversation stays readable, but is over for good.
+    pub fn close_chat(&self, local_path: &Path) -> Result<()> {
+        self.set_recording("chat_notebook", local_path, None)?;
+        self.0.lock().unwrap().execute("UPDATE recordings SET chat_closed = 1 WHERE local_path = ?1", params![local_path.to_string_lossy()])?;
         Ok(())
     }
 
@@ -584,6 +653,18 @@ mod tests {
         assert!(db.recording(rec).unwrap().retry_at.unwrap() >= first + 1800);
         db.set_error(rec, None).unwrap();
         assert_eq!(db.recording(rec).unwrap().retry_at, None);
+
+        // Follow-up questions: open, then closed for good; what was said stays and follows a move.
+        assert_eq!(db.chat(rec).unwrap().state, "none");
+        db.open_chat(rec, "nb1").unwrap();
+        db.add_chat_message(rec, "user", "질문").unwrap();
+        db.add_chat_message(rec, "assistant", "답").unwrap();
+        let chat = db.chat(rec).unwrap();
+        assert_eq!((chat.state, chat.notebook.as_deref(), chat.messages.len()), ("open", Some("nb1"), 2));
+        db.move_path(rec, Path::new("/v/moved.m4a")).unwrap();
+        db.close_chat(Path::new("/v/moved.m4a")).unwrap();
+        let chat = db.chat(Path::new("/v/moved.m4a")).unwrap();
+        assert_eq!((chat.state, chat.notebook, chat.messages[1].text.as_str()), ("closed", None, "답"));
 
         // Deliveries: one per (destination, recording), and an interrupted send is never retried blindly.
         let dest = db.save_destination(&Destination { id: 0, kind: "slack".into(), name: "팀 채널".into(), enabled: true, config: "{}".into() }).unwrap();

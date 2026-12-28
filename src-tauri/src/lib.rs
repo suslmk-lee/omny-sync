@@ -448,6 +448,62 @@ fn set_title(state: State<AppState>, rule_id: i64, path: String, title: String) 
     state.db.set_title_user(&file, (!title.is_empty()).then_some(title.as_str())).map_err(err)
 }
 
+// Follow-up questions go to NotebookLM outside the one-job-at-a-time lock: each has a
+// notebook of its own, so asking doesn't have to wait for a sync or transcription to finish.
+
+#[tauri::command(async)]
+fn get_chat(state: State<AppState>, rule_id: i64, path: String) -> Result<db::Chat, String> {
+    let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
+    state.db.chat(&audio).map_err(err)
+}
+
+/// Ask NotebookLM about a recording. The first question uploads the transcript to a
+/// notebook of its own, which then stays there until `close_chat`.
+#[tauri::command]
+async fn ask_chat(app: AppHandle, rule_id: i64, path: String, question: String) -> Result<db::Chat, String> {
+    let state = app.state::<AppState>();
+    let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("질문을 입력해 주세요".into());
+    }
+    let chat = state.db.chat(&audio).map_err(err)?;
+    let notebook = match (chat.state, chat.notebook) {
+        ("closed", _) => return Err("NotebookLM 세션을 삭제해 더 질문할 수 없습니다".into()),
+        (_, Some(notebook)) => notebook,
+        _ => {
+            let transcript = transcribe::transcript_path(&audio);
+            if !transcript.is_file() {
+                return Err("전사문이 있어야 질문할 수 있습니다".into());
+            }
+            let name = audio.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let title = state.db.recording(&audio).map_err(err)?.title().map_or(name, str::to_owned);
+            let notebook = transcribe::chat_open(&title, &transcript).await.map_err(err)?;
+            state.db.open_chat(&audio, &notebook).map_err(err)?;
+            log(&app, "info", format!("NotebookLM 질문 세션 시작 :: {title}"));
+            notebook
+        }
+    };
+    let answer = transcribe::chat_ask(&notebook, question).await.map_err(err)?;
+    state.db.add_chat_message(&audio, "user", question).map_err(err)?;
+    state.db.add_chat_message(&audio, "assistant", &answer).map_err(err)?;
+    state.db.chat(&audio).map_err(err)
+}
+
+/// Delete the recording's notebook from NotebookLM. What was asked and answered stays
+/// readable here, but no further questions are possible.
+#[tauri::command]
+async fn close_chat(app: AppHandle, rule_id: i64, path: String) -> Result<db::Chat, String> {
+    let state = app.state::<AppState>();
+    let audio = files::resolve(&rule_root(&state, rule_id)?.1, &path).map_err(err)?;
+    if let Some(notebook) = state.db.chat(&audio).map_err(err)?.notebook {
+        transcribe::chat_close(&notebook).await.map_err(err)?;
+        state.db.close_chat(&audio).map_err(err)?;
+        log(&app, "info", format!("NotebookLM 질문 세션 삭제 :: {}", audio.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    state.db.chat(&audio).map_err(err)
+}
+
 /// For one recording: redo the transcript (`what` = "transcript"), redo just the summary
 /// ("summary"), or create whatever is still missing ("retry").
 #[tauri::command]
@@ -1312,6 +1368,9 @@ pub fn run() {
             reveal_local_file,
             set_title,
             reprocess_file,
+            get_chat,
+            ask_chat,
+            close_chat,
             get_processing,
             set_summary_prompt,
             check_engine,

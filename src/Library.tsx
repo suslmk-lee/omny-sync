@@ -23,7 +23,93 @@ type Item = {
   error: string | null;
   deliveries: { id: number; destination_id: number; status: string; sent_at: number | null }[];
 };
-type View = "transcript" | "summary";
+type View = "transcript" | "summary" | "chat";
+type Chat = { state: "none" | "open" | "closed"; messages: { role: "user" | "assistant"; text: string; at: number }[] };
+
+/** Follow-up questions about one recording, answered by NotebookLM from its transcript. */
+function Questions({ file, onError }: { file: Item; onError: (message: string) => void }) {
+  const [chat, setChat] = useState<Chat | null>(null);
+  const [question, setQuestion] = useState("");
+  const [asking, setAsking] = useState(""); // the question being answered
+  const [closing, setClosing] = useState(false);
+  const end = useRef<HTMLDivElement>(null);
+  const target = { ruleId: file.rule_id, path: file.path };
+
+  useEffect(() => {
+    invoke<Chat>("get_chat", target).then(setChat, (e) => onError(String(e)));
+  }, []);
+  useEffect(() => end.current?.scrollIntoView({ block: "nearest" }), [chat, asking]);
+
+  const ask = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = question.trim();
+    if (!q || asking) return;
+    setAsking(q);
+    setQuestion("");
+    onError("");
+    invoke<Chat>("ask_chat", { ...target, question: q })
+      .then(setChat, (err) => (onError(String(err)), setQuestion(q)))
+      .finally(() => setAsking(""));
+  };
+  const close = () => {
+    setClosing(true);
+    invoke<Chat>("close_chat", target).then(setChat, (e) => onError(String(e))).finally(() => setClosing(false));
+  };
+
+  if (!chat) return <p className="p-3 text-sm text-slate-500">불러오는 중…</p>;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto rounded bg-slate-50 p-3 text-sm leading-relaxed text-slate-800">
+        {chat.messages.length === 0 && !asking && (
+          <p className="text-slate-500">
+            {file.transcript
+              ? "이 녹음에 대해 더 묻고 싶은 것을 적어 보세요. 첫 질문 때 전사문을 NotebookLM에 올리고, 이어지는 질문은 앞의 대화를 기억합니다."
+              : "전사문이 있어야 질문할 수 있습니다."}
+          </p>
+        )}
+        {chat.messages.map((m, i) =>
+          m.role === "user" ? (
+            <p key={i} className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap rounded-lg bg-blue-600 px-3 py-1.5 text-white">{m.text}</p>
+          ) : (
+            <div key={i} className="max-w-[92%] rounded-lg border border-slate-200 bg-white px-3 py-2">
+              <Markdown text={m.text} />
+            </div>
+          ),
+        )}
+        {asking && (
+          <>
+            <p className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap rounded-lg bg-blue-600 px-3 py-1.5 text-white">{asking}</p>
+            <p className="animate-pulse text-slate-500">{chat.state === "none" ? "전사문을 NotebookLM에 올리고 답을 기다리는 중…" : "NotebookLM의 답을 기다리는 중…"}</p>
+          </>
+        )}
+        <div ref={end} />
+      </div>
+      {chat.state === "closed" ? (
+        <p className="mt-3 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">NotebookLM 세션을 삭제해 더 질문할 수 없습니다. 위 대화는 이 Mac에 남아 있습니다.</p>
+      ) : (
+        <>
+          <form className="mt-3 flex gap-2" onSubmit={ask}>
+            <input
+              className={input}
+              placeholder={file.transcript ? "예: 결정된 일정만 표로 정리해 줘" : "전사문이 있어야 질문할 수 있습니다"}
+              value={question}
+              maxLength={2000}
+              disabled={!file.transcript || !!asking || closing}
+              onChange={(e) => setQuestion(e.target.value)}
+            />
+            <button className={btn} disabled={!file.transcript || !question.trim() || !!asking || closing}>{asking ? "답변 중…" : "질문"}</button>
+          </form>
+          {chat.state === "open" && (
+            <div className="mt-2 flex items-center justify-between gap-3 text-xs text-slate-500">
+              <span>이 녹음의 전사문이 내 NotebookLM에 남아 있습니다. 세션을 삭제하면 NotebookLM에서 지워지고, 더 질문할 수 없습니다.</span>
+              <Confirm label={closing ? "삭제 중…" : "세션 삭제"} armedLabel="한 번 더 누르면 삭제 (되돌릴 수 없음)" disabled={!!asking || closing} onConfirm={close} />
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
 
 const size = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
 const when = (secs: number) => {
@@ -118,7 +204,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
   }, [files]);
   const rules = [...new Map((files ?? []).map((f) => [f.rule_id, f.rule_name])).entries()];
   // What can be shown for this file, and under which reader kind.
-  const kind = !file ? null : file.audio ? (view === "summary" ? file.summary && "summary" : file.transcript && "transcript") : isText(file) && "self";
+  const kind = !file ? null : file.audio ? (view === "chat" ? null : view === "summary" ? file.summary && "summary" : file.transcript && "transcript") : isText(file) && "self";
   // Re-read the text when the file's results change, not on every list refresh.
   const version = file ? `${keyOf(file)}|${kind}|${file.transcript}|${file.summary}|${file.status}` : "";
 
@@ -309,6 +395,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                 <div role="tablist" className="flex w-fit gap-1 rounded-md bg-slate-100 p-1">
                   {tab("summary", "요약", file.summary)}
                   {tab("transcript", "전사", file.transcript)}
+                  {tab("chat", "질문", file.transcript)}
                 </div>
                 {view === "summary" && file.summary && <Confirm label="요약 다시 만들기" disabled={syncing || busy} onConfirm={() => reprocess("summary")} />}
                 {view === "transcript" && file.transcript && <Confirm label="다시 전사" disabled={syncing || busy} onConfirm={() => reprocess("transcript")} />}
@@ -328,6 +415,9 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                 ))}
               </div>
             )}
+            {file.audio && view === "chat" ? (
+              <Questions key={keyOf(file)} file={file} onError={setNotice} />
+            ) : (
             <div className="min-h-0 flex-1 overflow-y-auto rounded bg-slate-50 p-3 text-sm leading-relaxed text-slate-800">
               {!kind ? (
                 <p className="text-slate-500">
@@ -345,6 +435,7 @@ export default function Library({ stamp, syncing, rules: allRules, onSetup }: { 
                 <p className="whitespace-pre-wrap">{text.replace(/\n{3,}/g, "\n\n")}</p>
               )}
             </div>
+            )}
           </>
         )}
       </section>

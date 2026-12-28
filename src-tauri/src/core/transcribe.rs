@@ -275,6 +275,53 @@ impl Transcriber {
     }
 }
 
+// ---- Follow-up questions ---------------------------------------------------------------
+//
+// A conversation needs its source to stay in NotebookLM, and a notebook holds exactly one
+// conversation. So each recording the user asks about gets a notebook of its own, holding
+// its transcript, which stays until the user deletes it. The scratch notebook above is
+// still emptied after every job.
+
+const CHAT_TITLE: &str = "OmniSync 질문";
+
+/// Start a conversation: a new notebook with the recording's transcript in it. Returns the notebook's id.
+pub async fn chat_open(title: &str, transcript: &Path) -> Result<String> {
+    let cli = find_cli().context("notebooklm CLI를 찾을 수 없습니다. '처리' 메뉴에서 전사 엔진을 확인해 주세요")?;
+    let notebook = json_str(&run(&cli, &["create", &format!("{CHAT_TITLE} :: {title}"), "--json"], SHORT).await?, "/notebook/id")?;
+    let res: Result<()> = async {
+        let file = tokio::fs::canonicalize(transcript).await?;
+        let added = run(&cli, &["source", "add", file.to_str().context("경로가 UTF-8이 아닙니다")?, "--type", "file", "-n", &notebook, "--json"], Duration::from_secs(300)).await?;
+        run(&cli, &["source", "wait", &json_str(&added, "/source/id")?, "-n", &notebook, "--timeout", "300", "--json"], Duration::from_secs(360)).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        // Don't leave a half-made notebook behind.
+        let _ = run(&cli, &["delete", "-n", &notebook, "-y", "--json"], SHORT).await;
+        return Err(e);
+    }
+    Ok(notebook)
+}
+
+/// Ask the next question in a recording's conversation.
+pub async fn chat_ask(notebook: &str, question: &str) -> Result<String> {
+    let cli = find_cli().context("notebooklm CLI를 찾을 수 없습니다")?;
+    let asked = run(&cli, &["ask", "-n", notebook, "--json", "--", question], Duration::from_secs(600)).await?;
+    Ok(strip_citations(json_str(&asked, "/answer")?.trim()))
+}
+
+/// Delete a conversation's notebook, transcript and all. Succeeds if it is already gone.
+pub async fn chat_close(notebook: &str) -> Result<()> {
+    let cli = find_cli().context("notebooklm CLI를 찾을 수 없습니다")?;
+    let Err(e) = run(&cli, &["delete", "-n", notebook, "-y", "--json"], SHORT).await else { return Ok(()) };
+    // Deleted on the NotebookLM site meanwhile? Then there is nothing left to delete.
+    let list: Value = serde_json::from_str(&run(&cli, &["list", "--json"], SHORT).await?).context("notebooklm 출력 해석 실패")?;
+    if list["notebooks"].as_array().is_some_and(|all| !all.iter().any(|n| n["id"] == notebook)) {
+        return Ok(());
+    }
+    Err(e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +354,27 @@ mod tests {
         assert_eq!(split_title("**한 줄 요약**\n제목 없음"), (None, "**한 줄 요약**\n제목 없음"));
         assert_eq!(split_title("제목없는 문장입니다\n본문").0, None);
         assert_eq!(clean_title("  **  "), None);
+    }
+
+    /// Talks to the real NotebookLM account with a made-up transcript, and cleans up after itself:
+    /// `cargo test real_chat -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_chat() {
+        let file = std::env::temp_dir().join(format!("omni-sync-chat-{}.txt", std::process::id()));
+        std::fs::write(&file, "화자 1: 이번 주 배포는 목요일 오후 세 시에 합니다.\n화자 2: 담당자는 김하늘 님이고, 점검은 수요일에 끝냅니다.\n").unwrap();
+        let notebook = chat_open("시험", &file).await.unwrap();
+        let first = chat_ask(&notebook, "배포는 언제 하나요?").await.unwrap();
+        println!("1: {first}");
+        assert!(first.contains("목요일"));
+        // "그" only makes sense if the conversation continues.
+        let second = chat_ask(&notebook, "그 담당자는 누구인가요? 이름만 답하세요.").await.unwrap();
+        println!("2: {second}");
+        assert!(second.contains("김하늘"));
+        chat_close(&notebook).await.unwrap();
+        chat_close(&notebook).await.unwrap(); // already gone: still fine
+        assert!(chat_ask(&notebook, "아직 있나요?").await.is_err());
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Talks to the real NotebookLM account:
